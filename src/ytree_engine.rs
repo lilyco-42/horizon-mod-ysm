@@ -473,6 +473,16 @@ fn read_vec3(b: &[u8], off: &mut usize) -> Option<Vec3> {
 }
 
 fn load_file(slug: &str, ext: &str) -> Option<Vec<u8>> {
+    if ext == "ytree"
+        && let Some(bytes) = crate::embedded_models::ytree(slug)
+    {
+        return Some(bytes.to_vec());
+    }
+    if ext == "yanim"
+        && let Some(bytes) = crate::embedded_models::yanim(slug)
+    {
+        return Some(bytes.to_vec());
+    }
     let fname = format!("{slug}.{ext}");
     let mut paths = vec![PathBuf::from("player_models/ytree_models").join(&fname)];
     if let Ok(home) = std::env::var("HOME") {
@@ -1032,6 +1042,17 @@ fn named_clip(model: &YTreeModel, idx: Option<usize>) -> Option<&AnimSlot> {
     idx.and_then(|i| model.named.get(i)).map(|(_, c)| c)
 }
 
+/// Official YSM item-exact condition (`hold_mainhand$minecraft:iron_sword`, `use_offhand$...`):
+/// beats the classified `:sword` / `:bow` fallbacks, as `ItemConditionMatcher` does in the port.
+fn item_named(model: &YTreeModel, prefix: &str, item: Option<&str>) -> Option<usize> {
+    let id = item?;
+    let exact = format!("{prefix}${id}");
+    model
+        .named
+        .iter()
+        .position(|(name, _)| name.eq_ignore_ascii_case(&exact))
+}
+
 /// Evaluate official `AnimationRegister.java` state machine + `YesSteveModel-Native` `ModelState::Extract`
 /// with full client-side posture coverage (`death`, `sleep`, `boat`, `ride`, `elytra_fly`, `swim`, `swim_stand`,
 /// `ladder_up/down/stillness`, `fly`, `jump`, `sneak/sneaking`, `run`, `walk`, `idle`),
@@ -1047,6 +1068,8 @@ pub fn draw_ytree_model(
     st: &PlayerAnimState,
     main_stack: Option<&ItemStack>,
     off_stack: Option<&ItemStack>,
+    main_item: Option<&str>,
+    off_item: Option<&str>,
     head_scale: f32,
 ) -> (bool, &'static str) {
     let first_q = model.bones.iter().find_map(|b| b.quads.first());
@@ -1096,11 +1119,14 @@ pub fn draw_ytree_model(
     let suppress_head_look: bool;
     let suppress_arm_overlay: bool;
 
-    if let Some((_, clip)) = active_named {
+    if let Some((name, clip)) = active_named {
         state_name = "custom";
         suppress_head_look = false;
         suppress_arm_overlay = true;
-        let hold_last = clip.loop_mode == LOOP_HOLD_LAST;
+        // YSM's extra switch animations (`extra6s` 眼罩显示, …) keep their final frame so a
+        // click shows/hides the part; `/ysm_stop` returns to the automatic state.
+        let switch = name.starts_with("extra") && name.ends_with('s');
+        let hold_last = switch || clip.loop_mode == LOOP_HOLD_LAST;
         apply_slot(clip, time_sec, &mut attrs, false, hold_last);
     } else if active_gesture {
         let extra_slot = (SLOT_EXTRA_BASE + g_idx).min(SLOT_HOLD_SWORD - 1);
@@ -1314,17 +1340,41 @@ pub fn draw_ytree_model(
     let main_clip = if suppress_arm_overlay {
         None
     } else {
+        let item_use = item_named(model, "use_mainhand", main_item);
+        let item_hold = item_named(model, "hold_mainhand", main_item);
         match st.main_use {
-            UseKind::Bow => model.slots[SLOT_USE_BOW].as_ref().map(|c| ArmClip::Slot(SLOT_USE_BOW, c, true)).or(Some(ArmClip::Procedural(101))),
-            UseKind::Crossbow => named_clip(model, model.lookup.use_crossbow).or(model.slots[SLOT_USE_BOW].as_ref()).map(|c| ArmClip::Named(201, c, true)).or(Some(ArmClip::Procedural(101))),
-            UseKind::Eat => model.slots[SLOT_USE_EAT].as_ref().map(|c| ArmClip::Slot(SLOT_USE_EAT, c, false)).or(Some(ArmClip::Procedural(102))),
-            UseKind::Drink => named_clip(model, model.lookup.use_drink).or(model.slots[SLOT_USE_EAT].as_ref()).map(|c| ArmClip::Named(202, c, false)).or(Some(ArmClip::Procedural(102))),
-            UseKind::Block => named_clip(model, model.lookup.use_shield).or(model.slots[SLOT_HOLD_SHIELD].as_ref()).map(|c| ArmClip::Named(203, c, true)).or(Some(ArmClip::Procedural(103))),
-            UseKind::Spyglass => named_clip(model, model.lookup.use_spyglass).map(|c| ArmClip::Named(204, c, true)).or(Some(ArmClip::Procedural(104))),
-            UseKind::Spear => named_clip(model, model.lookup.use_spear).or(model.slots[SLOT_HOLD_SPEAR].as_ref()).map(|c| ArmClip::Named(205, c, true)).or(Some(ArmClip::Procedural(105))),
-            UseKind::Brush => named_clip(model, model.lookup.use_brush).map(|c| ArmClip::Named(206, c, false)).or(Some(ArmClip::Procedural(106))),
-            UseKind::Horn => named_clip(model, model.lookup.use_horn).map(|c| ArmClip::Named(207, c, true)).or(Some(ArmClip::Procedural(104))),
+            UseKind::Bow => item_use.map(|i| ArmClip::Named(910 + i as u32, &model.named[i].1, true))
+                .or_else(|| model.named.iter().position(|(n, _)| n.eq_ignore_ascii_case("use_mainhand:bow")).map(|i| ArmClip::Named(930 + i as u32, &model.named[i].1, true)))
+                .or_else(|| model.slots[SLOT_USE_BOW].as_ref().map(|c| ArmClip::Slot(SLOT_USE_BOW, c, true)))
+                .or(Some(ArmClip::Procedural(101))),
+            UseKind::Crossbow => item_use.map(|i| ArmClip::Named(910 + i as u32, &model.named[i].1, true))
+                .or_else(|| named_clip(model, model.lookup.use_crossbow).or(model.slots[SLOT_USE_BOW].as_ref()).map(|c| ArmClip::Named(201, c, true)))
+                .or(Some(ArmClip::Procedural(101))),
+            UseKind::Eat => item_use.map(|i| ArmClip::Named(910 + i as u32, &model.named[i].1, false))
+                .or_else(|| model.slots[SLOT_USE_EAT].as_ref().map(|c| ArmClip::Slot(SLOT_USE_EAT, c, false)))
+                .or(Some(ArmClip::Procedural(102))),
+            UseKind::Drink => item_use.map(|i| ArmClip::Named(910 + i as u32, &model.named[i].1, false))
+                .or_else(|| named_clip(model, model.lookup.use_drink).or(model.slots[SLOT_USE_EAT].as_ref()).map(|c| ArmClip::Named(202, c, false)))
+                .or(Some(ArmClip::Procedural(102))),
+            UseKind::Block => item_use.map(|i| ArmClip::Named(910 + i as u32, &model.named[i].1, true))
+                .or_else(|| named_clip(model, model.lookup.use_shield).or(model.slots[SLOT_HOLD_SHIELD].as_ref()).map(|c| ArmClip::Named(203, c, true)))
+                .or(Some(ArmClip::Procedural(103))),
+            UseKind::Spyglass => item_use.map(|i| ArmClip::Named(910 + i as u32, &model.named[i].1, true))
+                .or_else(|| named_clip(model, model.lookup.use_spyglass).map(|c| ArmClip::Named(204, c, true)))
+                .or(Some(ArmClip::Procedural(104))),
+            UseKind::Spear => item_use.map(|i| ArmClip::Named(910 + i as u32, &model.named[i].1, true))
+                .or_else(|| named_clip(model, model.lookup.use_spear).or(model.slots[SLOT_HOLD_SPEAR].as_ref()).map(|c| ArmClip::Named(205, c, true)))
+                .or(Some(ArmClip::Procedural(105))),
+            UseKind::Brush => item_use.map(|i| ArmClip::Named(910 + i as u32, &model.named[i].1, false))
+                .or_else(|| named_clip(model, model.lookup.use_brush).map(|c| ArmClip::Named(206, c, false)))
+                .or(Some(ArmClip::Procedural(106))),
+            UseKind::Horn => item_use.map(|i| ArmClip::Named(910 + i as u32, &model.named[i].1, true))
+                .or_else(|| named_clip(model, model.lookup.use_horn).map(|c| ArmClip::Named(207, c, true)))
+                .or(Some(ArmClip::Procedural(104))),
             UseKind::None => {
+                if let Some(i) = item_hold {
+                    Some(ArmClip::Named(920 + i as u32, &model.named[i].1, true))
+                } else {
                 let s = match st.main_cat {
                     HeldCat::Empty | HeldCat::Item => None,
                     HeldCat::Sword => Some((SLOT_HOLD_SWORD, true)),
@@ -1342,6 +1392,7 @@ pub fn draw_ytree_model(
                         ArmClip::Procedural(slot_id as u32)
                     }
                 })
+                }
             }
         }
     };
@@ -1427,28 +1478,36 @@ pub fn draw_ytree_model(
     }
 
     // Layer 2.5b: Official YSM Offhand `hold_offhand:*` + `use_offhand:*`!
+    let item_off_use = item_named(model, "use_offhand", off_item);
+    let item_off_hold = item_named(model, "hold_offhand", off_item);
     let off_clip: Option<(u32, Option<&AnimSlot>, bool)> = if suppress_arm_overlay {
         None
     } else {
         match st.off_use {
-            UseKind::Block => Some((301, named_clip(model, model.lookup.use_off_shield), true)),
-            UseKind::Eat => Some((302, named_clip(model, model.lookup.use_off_eat), false)),
-            UseKind::Drink => Some((303, named_clip(model, model.lookup.use_off_drink), false)),
-            UseKind::Bow => Some((304, named_clip(model, model.lookup.use_off_bow), true)),
-            UseKind::Crossbow => Some((305, named_clip(model, model.lookup.use_off_crossbow), true)),
-            UseKind::Spear => Some((306, named_clip(model, model.lookup.use_off_spear), true)),
-            UseKind::Spyglass | UseKind::Horn => Some((307, named_clip(model, model.lookup.use_off_spyglass), true)),
+            UseKind::Block => item_off_use.map(|i| (940 + i as u32, Some(&model.named[i].1), true)).or(Some((301, named_clip(model, model.lookup.use_off_shield), true))),
+            UseKind::Eat => item_off_use.map(|i| (940 + i as u32, Some(&model.named[i].1), false)).or(Some((302, named_clip(model, model.lookup.use_off_eat), false))),
+            UseKind::Drink => item_off_use.map(|i| (940 + i as u32, Some(&model.named[i].1), false)).or(Some((303, named_clip(model, model.lookup.use_off_drink), false))),
+            UseKind::Bow => item_off_use.map(|i| (940 + i as u32, Some(&model.named[i].1), true)).or(Some((304, named_clip(model, model.lookup.use_off_bow), true))),
+            UseKind::Crossbow => item_off_use.map(|i| (940 + i as u32, Some(&model.named[i].1), true)).or(Some((305, named_clip(model, model.lookup.use_off_crossbow), true))),
+            UseKind::Spear => item_off_use.map(|i| (940 + i as u32, Some(&model.named[i].1), true)).or(Some((306, named_clip(model, model.lookup.use_off_spear), true))),
+            UseKind::Spyglass | UseKind::Horn => item_off_use.map(|i| (940 + i as u32, Some(&model.named[i].1), true)).or(Some((307, named_clip(model, model.lookup.use_off_spyglass), true))),
             UseKind::Brush => Some((308, None, false)),
-            UseKind::None => match st.off_cat {
-                HeldCat::Empty | HeldCat::Item => None,
-                HeldCat::Shield => Some((311, named_clip(model, model.lookup.hold_off_shield), true)),
-                HeldCat::Sword => Some((312, named_clip(model, model.lookup.hold_off_sword), true)),
-                HeldCat::Bow => Some((313, named_clip(model, model.lookup.hold_off_bow), true)),
-                HeldCat::Crossbow => Some((314, named_clip(model, model.lookup.hold_off_crossbow), true)),
-                HeldCat::Tool => Some((315, named_clip(model, model.lookup.hold_off_tool), true)),
-                HeldCat::Fishing => Some((316, named_clip(model, model.lookup.hold_off_fishing), false)),
-                HeldCat::Spear => Some((317, named_clip(model, model.lookup.hold_off_spear), true)),
-            },
+            UseKind::None => {
+                if let Some(i) = item_off_hold {
+                    Some((970 + i as u32, Some(&model.named[i].1), true))
+                } else {
+                match st.off_cat {
+                    HeldCat::Empty | HeldCat::Item => None,
+                    HeldCat::Shield => Some((311, named_clip(model, model.lookup.hold_off_shield), true)),
+                    HeldCat::Sword => Some((312, named_clip(model, model.lookup.hold_off_sword), true)),
+                    HeldCat::Bow => Some((313, named_clip(model, model.lookup.hold_off_bow), true)),
+                    HeldCat::Crossbow => Some((314, named_clip(model, model.lookup.hold_off_crossbow), true)),
+                    HeldCat::Tool => Some((315, named_clip(model, model.lookup.hold_off_tool), true)),
+                    HeldCat::Fishing => Some((316, named_clip(model, model.lookup.hold_off_fishing), false)),
+                    HeldCat::Spear => Some((317, named_clip(model, model.lookup.hold_off_spear), true)),
+                }
+                }
+            }
         }
     };
 

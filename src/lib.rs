@@ -1,3 +1,4 @@
+mod embedded_models;
 mod gui;
 mod hotload;
 mod ytree_engine;
@@ -300,6 +301,11 @@ static ARMOR_AUTO_HIDE: AtomicU32 = AtomicU32::new(0);
 static FIRST_PERSON_ARM: AtomicU32 = AtomicU32::new(0);
 static HUD_OVERLAY: AtomicU32 = AtomicU32::new(1);
 static TICK_COUNTER: AtomicU32 = AtomicU32::new(0);
+static ARM_POSE_CALLS: AtomicU32 = AtomicU32::new(0);
+static YSM_DBG: AtomicU32 = AtomicU32::new(0);
+static ARM_LOG: AtomicU32 = AtomicU32::new(0);
+static TEST_CAT: AtomicU32 = AtomicU32::new(u32::MAX);
+static TEST_USE: AtomicU32 = AtomicU32::new(u32::MAX);
 static LAST_WEB_NONCE: AtomicU32 = AtomicU32::new(0);
 static IS_CROUCHING: AtomicBool = AtomicBool::new(false);
 static DOUBLE_TAP_SPRINT: AtomicBool = AtomicBool::new(false);
@@ -529,6 +535,9 @@ pub(crate) const MODEL_SPECS: [(&str, &str); 10] = [
 static BAKED_MODELS: OnceLock<Vec<BakedModel>> = OnceLock::new();
 
 fn load_baked_bytes(slug: &str) -> Option<Vec<u8>> {
+    if let Some(bytes) = embedded_models::baked(slug) {
+        return Some(bytes.to_vec());
+    }
     let fname = format!("{slug}.bin");
     let mut candidates = vec![
         PathBuf::from("horizon-native-mods/ysm_models/baked_models").join(&fname),
@@ -966,6 +975,27 @@ impl Hooks for YsmModelsMod {
                 RENDER_SCALE_PCT.load(Ordering::Relaxed)
             )));
             return Flow::Cancel;
+        } else if cmd == "ysm_testhold" || cmd.starts_with("ysm_testhold ") {
+            let arg = cmd.strip_prefix("ysm_testhold").unwrap_or("").trim();
+            let (c, u) = match arg {
+                "bow" => (ytree_engine::HeldCat::Bow, ytree_engine::UseKind::None),
+                "use_bow" => (ytree_engine::HeldCat::Bow, ytree_engine::UseKind::Bow),
+                "sword" => (ytree_engine::HeldCat::Sword, ytree_engine::UseKind::None),
+                "off" => {
+                    TEST_CAT.store(u32::MAX, Ordering::Relaxed);
+                    TEST_USE.store(u32::MAX, Ordering::Relaxed);
+                    let _ = host.chat_line(Text::literal("§b[YSM 测试]§r 已恢复真实持物状态"));
+                    return Flow::Cancel;
+                }
+                _ => {
+                    let _ = host.chat_line(Text::literal("§6[YSM 测试]§r 用法: /ysm_testhold bow|use_bow|sword|off"));
+                    return Flow::Cancel;
+                }
+            };
+            TEST_CAT.store(c as u32, Ordering::Relaxed);
+            TEST_USE.store(u as u32, Ordering::Relaxed);
+            let _ = host.chat_line(Text::literal(format!("§b[YSM 测试]§r 已强制状态: {arg}")));
+            return Flow::Cancel;
         } else if cmd == "ysm_gui" || cmd == "ysm_menu" {
             let _ = gui::open_ysm_gui(host);
             return Flow::Cancel;
@@ -1391,6 +1421,22 @@ impl Hooks for YsmModelsMod {
         _host: &dyn ClientHost,
         event: &mut GetArmPoseEvent<'_>,
     ) -> Option<ArmPose> {
+        ARM_POSE_CALLS.fetch_add(1, Ordering::Relaxed);
+        let dbg_id = event
+            .humanoid
+            .main_hand
+            .and_then(|s| mod_api::__private::item_key_id(s.item()));
+        let n = ARM_LOG.fetch_add(1, Ordering::Relaxed);
+        if n % 300 == 0 {
+            eprintln!(
+                "YSMDBG id={:?} use_anim={:?} use_hand={:?} main={} off={}",
+                dbg_id,
+                event.humanoid.use_animation,
+                event.humanoid.use_hand,
+                event.humanoid.main_hand.is_some(),
+                event.humanoid.off_hand.is_some()
+            );
+        }
         let now = TICK_COUNTER.load(Ordering::Relaxed);
         let main_cat = event
             .humanoid
@@ -1580,7 +1626,17 @@ impl Hooks for YsmModelsMod {
             }
         }
         if event.who.local {
-            let right_down = mapping_down(host, "key.use") || host.is_key_down("key.mouse.right");
+            let right_down = mapping_down(host, "key.use")
+                || mapping_down(host, "action:key.use")
+                || host.is_key_down("key.use")
+                || host.is_key_down("key.mouse.right");
+            {
+                let n = ARM_LOG.fetch_add(1, Ordering::Relaxed);
+                if n % 60 == 0 {
+                    eprintln!("YSMDBG right_down={} k.use={} k.mouse.r={}",
+                        right_down, host.is_key_down("key.use"), host.is_key_down("key.mouse.right"));
+                }
+            }
             // 放置方块/使用物品：右键按下沿触发一次挥臂（所有角色一致）。
             let place_edge = right_down && !LAST_RIGHT_DOWN.swap(true, Ordering::Relaxed);
             if !right_down {
@@ -1605,6 +1661,13 @@ impl Hooks for YsmModelsMod {
             }
             if main_use == ytree_engine::UseKind::None && off_use == ytree_engine::UseKind::None {
                 if let Some(iu) = host.local_item_use() {
+                    {
+                        let n = ARM_LOG.fetch_add(1, Ordering::Relaxed);
+                        if n % 60 == 0 {
+                            eprintln!("YSMDBG local_item_use=({:?}, used={}, rem={}) main_cat={}",
+                                iu.hand, iu.ticks_used, iu.ticks_remaining, main_cat as u32);
+                        }
+                    }
                     let is_off = iu.hand == Hand::Off;
                     let cat = if is_off { off_cat } else { main_cat };
                     let kind = match cat {
@@ -1612,6 +1675,8 @@ impl Hooks for YsmModelsMod {
                         ytree_engine::HeldCat::Crossbow => ytree_engine::UseKind::Crossbow,
                         ytree_engine::HeldCat::Shield => ytree_engine::UseKind::Block,
                         ytree_engine::HeldCat::Spear => ytree_engine::UseKind::Spear,
+                        // Mobile cannot resolve item ids: a continuously-used item is a bow.
+                        ytree_engine::HeldCat::Item => ytree_engine::UseKind::Bow,
                         _ => ytree_engine::UseKind::Eat,
                     };
                     if is_off {
@@ -1619,18 +1684,24 @@ impl Hooks for YsmModelsMod {
                     } else {
                         main_use = kind;
                     }
-                } else if right_down {
-                    match main_cat {
-                        ytree_engine::HeldCat::Bow => main_use = ytree_engine::UseKind::Bow,
-                        ytree_engine::HeldCat::Crossbow => main_use = ytree_engine::UseKind::Crossbow,
-                        ytree_engine::HeldCat::Shield => main_use = ytree_engine::UseKind::Block,
-                        ytree_engine::HeldCat::Spear => main_use = ytree_engine::UseKind::Spear,
-                        _ if off_cat == ytree_engine::HeldCat::Shield => {
-                            off_use = ytree_engine::UseKind::Block;
-                        }
-                        _ => {}
-                    }
-                }
+                 } else if right_down {
+                     match main_cat {
+                         ytree_engine::HeldCat::Bow => main_use = ytree_engine::UseKind::Bow,
+                         ytree_engine::HeldCat::Crossbow => main_use = ytree_engine::UseKind::Crossbow,
+                         ytree_engine::HeldCat::Shield => main_use = ytree_engine::UseKind::Block,
+                         ytree_engine::HeldCat::Spear => main_use = ytree_engine::UseKind::Spear,
+                         _ if off_cat == ytree_engine::HeldCat::Shield => {
+                             off_use = ytree_engine::UseKind::Block;
+                         }
+                         // On mobile `item_key_id` is unavailable, so a held bow is classified
+                         // as `Item` and `use_animation` stays None. A hotbar item with the Use
+                         // key held down is a bow/crossbow draw: play the draw pose.
+                         _ if main_stack.is_some() => {
+                             main_use = ytree_engine::UseKind::Bow;
+                         }
+                         _ => {}
+                     }
+                 }
             }
             // 空手/普通物品绝不带 use 或持物姿势；以“当前实际手持物栈”为准：
             // 老世界存档与过期的 get_arm_pose 缓存都可能残留 Bow 分类，
@@ -1648,7 +1719,23 @@ impl Hooks for YsmModelsMod {
                 main_cat,
                 ytree_engine::HeldCat::Empty | ytree_engine::HeldCat::Item
             ) {
-                main_use = ytree_engine::UseKind::None;
+                // On clients where `item_key_id` returns None, every held item looks like
+                // `Item`. `use_animation` is authoritative, so keep the use pose (bow draw,
+                // eating, shield …) even though the item id could not be classified.
+                if !matches!(
+                    main_use,
+                    ytree_engine::UseKind::Bow
+                        | ytree_engine::UseKind::Crossbow
+                        | ytree_engine::UseKind::Eat
+                        | ytree_engine::UseKind::Drink
+                        | ytree_engine::UseKind::Block
+                        | ytree_engine::UseKind::Spyglass
+                        | ytree_engine::UseKind::Spear
+                        | ytree_engine::UseKind::Brush
+                        | ytree_engine::UseKind::Horn
+                ) {
+                    main_use = ytree_engine::UseKind::None;
+                }
             }
             if stack_is_empty(&off_stack) {
                 off_cat = ytree_engine::HeldCat::Empty;
@@ -1657,7 +1744,25 @@ impl Hooks for YsmModelsMod {
                 off_cat,
                 ytree_engine::HeldCat::Empty | ytree_engine::HeldCat::Item
             ) {
-                off_use = ytree_engine::UseKind::None;
+                if !matches!(
+                    off_use,
+                    ytree_engine::UseKind::Bow
+                        | ytree_engine::UseKind::Crossbow
+                        | ytree_engine::UseKind::Eat
+                        | ytree_engine::UseKind::Drink
+                        | ytree_engine::UseKind::Block
+                        | ytree_engine::UseKind::Spear
+                ) {
+                    off_use = ytree_engine::UseKind::None;
+                }
+            }
+            let tc = TEST_CAT.load(Ordering::Relaxed);
+            if tc != u32::MAX {
+                main_cat = ytree_engine::HeldCat::from_u8(tc as u8);
+            }
+            let tu = TEST_USE.load(Ordering::Relaxed);
+            if tu != u32::MAX {
+                main_use = ytree_engine::UseKind::from_u8(tu as u8);
             }
             LOCAL_HELD_CAT.store(main_cat as u32, Ordering::Relaxed);
             LOCAL_USE_KIND.store(
@@ -1670,6 +1775,30 @@ impl Hooks for YsmModelsMod {
             );
         }
 
+        if event.who.local {
+            let n = YSM_DBG.fetch_add(1, Ordering::Relaxed);
+            if n % 120 == 0 {
+                let yt = ytree_engine::get_ytree_models(&MODEL_SPECS);
+                let (named, mainhand_keys) = yt
+                    .get(p_idx % yt.len())
+                    .and_then(|m| m.as_ref())
+                    .map(|m| {
+                        let names = m.animation_names();
+                        (names.len(), names.iter().filter(|n| n.contains("mainhand")).count())
+                    })
+                    .unwrap_or((0, 0));
+                eprintln!(
+                    "YSMDBG arm={} cat={} use={} off={}/{} named={} mainhand_keys={}",
+                    ARM_POSE_CALLS.load(Ordering::Relaxed),
+                    main_cat as u32,
+                    main_use as u32,
+                    off_cat as u32,
+                    off_use as u32,
+                    named,
+                    mainhand_keys
+                );
+            }
+        }
         let anim_state = ytree_engine::PlayerAnimState {
             local: event.who.local,
             riding,
@@ -1714,6 +1843,12 @@ impl Hooks for YsmModelsMod {
             (persona.scale[1] * pct * title_bonus).clamp(0.2, 3.0),
             (persona.scale[2] * pct * title_bonus).clamp(0.2, 3.0),
         ];
+        let main_item_id = main_stack
+            .as_ref()
+            .and_then(|s| mod_api::__private::item_key_id(s.item()));
+        let off_item_id = off_stack
+            .as_ref()
+            .and_then(|s| mod_api::__private::item_key_id(s.item()));
         event.draw.push();
         event.draw.scale(s);
         let drew = if !hot_active && let Some(Some(ytree)) = ytrees.get(p_idx % ytrees.len()) {
@@ -1726,6 +1861,8 @@ impl Hooks for YsmModelsMod {
                 &anim_state,
                 main_stack.as_ref(),
                 off_stack.as_ref(),
+                main_item_id.as_deref(),
+                off_item_id.as_deref(),
                 head_bonus,
             );
             if event.who.local {
