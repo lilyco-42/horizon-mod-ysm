@@ -241,6 +241,9 @@ struct TreeQuad {
 }
 
 struct TreeBone {
+    // YTR1 is a parent-first tree. Distinct controllers may share a BoneRole.
+    name: String,
+    parent: Option<usize>,
     role: BoneRole,
     is_core_root: bool,
     is_gui_prop: bool,
@@ -363,6 +366,21 @@ pub struct YTreeModel {
 }
 
 impl YTreeModel {
+    #[cfg(test)]
+    pub(crate) fn clip_info(&self, i: usize) -> (f32, usize) {
+        let slot = &self.named[i].1;
+        (slot.length, slot.frame_count)
+    }
+
+    pub(crate) fn animation_name(&self, i: usize) -> Option<&str> {
+        self.named.get(i).map(|(name, _)| name.as_str())
+    }
+
+    pub(crate) fn holding(&self, index:usize,elapsed:f64)->bool {
+        self.named.get(index).is_some_and(|(name,clip)|
+            hold_final(name,clip) && elapsed>=f64::from(clip.length))
+    }
+
     pub fn animation_names(&self) -> Vec<&str> {
         self.named.iter().map(|(n, _)| n.as_str()).collect()
     }
@@ -404,6 +422,23 @@ impl Default for BoneAttr {
             scale: [1.0; 3],
         }
     }
+}
+
+fn animated_rotation(bone: &TreeBone, attr: &BoneAttr) -> Vec3 {
+    let locator_rot_corrupt = bone.is_locator
+        && ((attr.rot[0] - attr.pos[0]).abs() < 0.02
+            && (attr.rot[1] - attr.pos[1]).abs() < 0.02
+            && (attr.rot[2] - attr.pos[2]).abs() < 0.02
+            || ((attr.rot[0] - attr.rot[1]).abs() < 0.01
+                && (attr.rot[1] - attr.rot[2]).abs() < 0.01
+                && attr.rot[0].abs() > 0.5)
+            || attr.rot[0].abs() > 3.2
+            || attr.rot[1].abs() > 3.2
+            || attr.rot[2].abs() > 3.2);
+    let rx = if locator_rot_corrupt { bone.rest_rotation[0] } else { bone.rest_rotation[0] + attr.rot[0] };
+    let ry = if locator_rot_corrupt { bone.rest_rotation[1] } else { bone.rest_rotation[1] + attr.rot[1] };
+    let rz = if locator_rot_corrupt { bone.rest_rotation[2] } else { bone.rest_rotation[2] + attr.rot[2] };
+    [rx,ry,rz]
 }
 
 fn euler_zyx(a: Vec3) -> Mat4 {
@@ -598,19 +633,31 @@ fn decode_ytree(slug: &str, sprite: &'static str, b: &[u8]) -> Option<YTreeModel
     let mut off = 4usize;
     let count = read_u16(b, &mut off)? as usize;
     let scale = read_f32(b, &mut off)?;
-    let mut bones = Vec::with_capacity(count);
+    let mut bones: Vec<TreeBone> = Vec::with_capacity(count);
     for _ in 0..count {
         let nlen = *b.get(off)? as usize;
         off += 1;
         let name = std::str::from_utf8(b.get(off..off + nlen)?).ok()?;
         off += nlen;
-        off += 2; // parent_index
+        let parent_id = read_u16(b, &mut off)?;
+        let parent = (parent_id != u16::MAX).then_some(parent_id as usize);
         let depth = read_u16(b, &mut off)? as usize;
         let subtree_end = read_u16(b, &mut off)? as usize;
+        let expected_depth = match parent {
+            Some(index) => bones.get(index)?.depth + 1,
+            None => 0,
+        };
+        if depth != expected_depth || subtree_end <= bones.len() || subtree_end > count {
+            return None;
+        }
         let pivot = read_vec3(b, &mut off)?;
         let rest_rotation = read_vec3(b, &mut off)?;
         let qcnt = u32::from_le_bytes([*b.get(off)?, *b.get(off + 1)?, *b.get(off + 2)?, *b.get(off + 3)?]) as usize;
         off += 4;
+        if !pivot.iter().chain(rest_rotation.iter()).all(|v| v.is_finite())
+            || qcnt > b.len().saturating_sub(off) / 64 {
+            return None;
+        }
         let mut quads = Vec::with_capacity(qcnt);
         for _ in 0..qcnt {
             let c0 = read_vec3(b, &mut off)?;
@@ -635,6 +682,8 @@ fn decode_ytree(slug: &str, sprite: &'static str, b: &[u8]) -> Option<YTreeModel
         let is_locator = lower.ends_with("locator");
         let role = classify_bone(&lower);
         bones.push(TreeBone {
+            name: lower,
+            parent,
             role,
             is_core_root,
             is_gui_prop,
@@ -670,6 +719,28 @@ fn lerp3(a: Vec3, b: Vec3, t: f32) -> Vec3 {
         a[1] + (b[1] - a[1]) * t,
         a[2] + (b[2] - a[2]) * t,
     ]
+}
+
+/// A gesture starts when it becomes visible, not at an arbitrary phase of world time.
+static PREVIEW_START: Mutex<Option<f32>> = Mutex::new(None);
+
+pub(crate) fn reset_preview() {
+    if let Ok(mut start) = PREVIEW_START.lock() {
+        *start = None;
+    }
+}
+
+fn preview_time(time: f32, active: bool) -> f32 {
+    let Ok(mut start) = PREVIEW_START.lock() else { return time };
+    if !active || start.is_some_and(|s| time < s) {
+        *start = None;
+    }
+    if active { time - *start.get_or_insert(time) } else { time }
+}
+
+fn hold_final(name: &str, clip: &AnimSlot) -> bool {
+    matches!(clip.loop_mode, LOOP_HOLD_LAST | LOOP_ONCE)
+        || (name.starts_with("extra") && name.ends_with('s'))
 }
 
 fn apply_slot(slot: &AnimSlot, time_sec: f32, attrs: &mut [BoneAttr], additive: bool, hold_last: bool) {
@@ -1054,44 +1125,27 @@ fn item_named(model: &YTreeModel, prefix: &str, item: Option<&str>) -> Option<us
         .position(|(name, _)| name.eq_ignore_ascii_case(&exact))
 }
 
-/// Evaluate official `AnimationRegister.java` state machine + `YesSteveModel-Native` `ModelState::Extract`
-/// with full client-side posture coverage (`death`, `sleep`, `boat`, `ride`, `elytra_fly`, `swim`, `swim_stand`,
-/// `ladder_up/down/stillness`, `fly`, `jump`, `sneak/sneaking`, `run`, `walk`, `idle`),
-/// mainhand & offhand `arm.animation.json` hold / use / swing overlays, silky cross-fade blending,
-/// and 3D held item rendering directly on the animated hand locator bones!
-#[allow(clippy::too_many_arguments)]
-pub fn draw_ytree_model(
-    draw: &mut dyn BlockEntityDrawContext,
-    model: &YTreeModel,
-    g_idx: usize,
-    named_anim_idx: Option<usize>,
-    player: &MobRender<'_>,
-    st: &PlayerAnimState,
-    main_stack: Option<&ItemStack>,
-    off_stack: Option<&ItemStack>,
-    main_item: Option<&str>,
-    off_item: Option<&str>,
-    head_scale: f32,
-) -> (bool, &'static str) {
-    let first_q = model.bones.iter().find_map(|b| b.quads.first());
-    if let Some(q) = first_q {
-        draw.push();
-        draw.scale([0.0, 0.0, 0.0]);
-        let ok = draw.quad(model.sprite, q.corners, q.uv16, 0xFFFFFF);
-        draw.pop();
-        if !ok {
-            return (false, "none");
-        }
-    } else {
-        return (false, "none");
-    }
+#[derive(Clone, Copy)]
+pub(super) struct PlayerFrame<'a> {
+    pub player: &'a MobRender<'a>,
+    pub st: &'a PlayerAnimState,
+    pub items: [Option<&'a str>; 2],
+    pub gesture: usize,
+}
 
-    let time_sec = (draw.animation_time() as f32) * 0.05;
+/// Shared layer sampler. Neither the material atlas nor YTree quads are needed here.
+fn evaluate_pose(
+    model: &YTreeModel,
+    frame: PlayerFrame<'_>,
+    named_anim_idx: Option<usize>,
+    time_sec: f32,
+) -> (Vec<BoneAttr>, &'static str) {
+    let PlayerFrame { player, st, items: [main_item, off_item], gesture: g_idx } = frame;
     let walk_speed = player.walk_speed.min(1.0);
     let is_moving = st.moving || walk_speed > 0.03;
     let in_air = if st.local { st.jumping } else { !player.on_ground };
     let is_dead = player.death_time > 0;
-    let tint = if player.hurt_time > 0 || is_dead { 0xFF8888 } else { 0xFFFFFF };
+
 
     let mut attrs = vec![BoneAttr::default(); model.bones.len()];
 
@@ -1116,6 +1170,11 @@ pub fn draw_ytree_model(
         && !st.crouching
         && !in_air
         && player.hurt_time == 0;
+    let action_time = if st.local {
+        preview_time(time_sec, active_named.is_some() || active_gesture)
+    } else {
+        time_sec
+    };
     let state_name: &'static str;
     let suppress_head_look: bool;
     let suppress_arm_overlay: bool;
@@ -1126,9 +1185,7 @@ pub fn draw_ytree_model(
         suppress_arm_overlay = true;
         // YSM's extra switch animations (`extra6s` 眼罩显示, …) keep their final frame so a
         // click shows/hides the part; `/ysm_stop` returns to the automatic state.
-        let switch = name.starts_with("extra") && name.ends_with('s');
-        let hold_last = switch || clip.loop_mode == LOOP_HOLD_LAST;
-        apply_slot(clip, time_sec, &mut attrs, false, hold_last);
+        apply_slot(clip, action_time, &mut attrs, false, hold_final(name, clip));
     } else if active_gesture {
         let extra_slot = (SLOT_EXTRA_BASE + g_idx).min(SLOT_HOLD_SWORD - 1);
         state_name = match g_idx {
@@ -1145,7 +1202,7 @@ pub fn draw_ytree_model(
         suppress_arm_overlay = true;
         if g_idx <= 7 {
             if let Some(ref clip) = model.slots[extra_slot] {
-                apply_slot(clip, time_sec, &mut attrs, false, false);
+                apply_slot(clip, action_time, &mut attrs, false, hold_final("", clip));
             } else {
                 if let Some(ref idle) = model.slots[SLOT_IDLE] {
                     apply_slot(idle, time_sec, &mut attrs, false, false);
@@ -1690,6 +1747,46 @@ pub fn draw_ytree_model(
         }
     }
 
+    (attrs, state_name)
+}
+
+/// Evaluate official `AnimationRegister.java` state machine + `YesSteveModel-Native` `ModelState::Extract`
+/// with full client-side posture coverage (`death`, `sleep`, `boat`, `ride`, `elytra_fly`, `swim`, `swim_stand`,
+/// `ladder_up/down/stillness`, `fly`, `jump`, `sneak/sneaking`, `run`, `walk`, `idle`),
+/// mainhand & offhand `arm.animation.json` hold / use / swing overlays, silky cross-fade blending,
+/// and 3D held item rendering directly on the animated hand locator bones!
+#[allow(clippy::too_many_arguments)]
+pub fn draw_ytree_model(
+    draw: &mut dyn BlockEntityDrawContext,
+    model: &YTreeModel,
+    g_idx: usize,
+    named_anim_idx: Option<usize>,
+    player: &MobRender<'_>,
+    st: &PlayerAnimState,
+    main_stack: Option<&ItemStack>,
+    off_stack: Option<&ItemStack>,
+    main_item: Option<&str>,
+    off_item: Option<&str>,
+    head_scale: f32,
+) -> (bool, &'static str) {
+    let first_q = model.bones.iter().find_map(|b| b.quads.first());
+    if let Some(q) = first_q {
+        draw.push();
+        draw.scale([0.0, 0.0, 0.0]);
+        let ok = draw.quad(model.sprite, q.corners, q.uv16, 0xFFFFFF);
+        draw.pop();
+        if !ok {
+            return (false, "none");
+        }
+    } else {
+        return (false, "none");
+    }
+
+    let time_sec = (draw.animation_time() as f32) * 0.05;
+    let tint = if player.hurt_time > 0 || player.death_time > 0 { 0xFF8888 } else { 0xFFFFFF };
+    let frame = PlayerFrame { player, st, items: [main_item, off_item], gesture: g_idx };
+    let (mut attrs, state_name) = evaluate_pose(model, frame, named_anim_idx, time_sec);
+
     // 个别角色（“娘”系）头身比偏大：单独缩 Head 骨骼及其子树，不影响身体。
     if (head_scale - 1.0).abs() > 1e-3 {
         let hs = head_scale.clamp(0.4, 1.5);
@@ -1723,19 +1820,7 @@ pub fn draw_ytree_model(
             (bone.pivot[1] + attr.pos[1]) * MODEL_UNIT,
             (bone.pivot[2] + attr.pos[2]) * MODEL_UNIT,
         );
-        let locator_rot_corrupt = bone.is_locator
-            && ((attr.rot[0] - attr.pos[0]).abs() < 0.02
-                && (attr.rot[1] - attr.pos[1]).abs() < 0.02
-                && (attr.rot[2] - attr.pos[2]).abs() < 0.02
-                || ((attr.rot[0] - attr.rot[1]).abs() < 0.01
-                    && (attr.rot[1] - attr.rot[2]).abs() < 0.01
-                    && attr.rot[0].abs() > 0.5)
-                || attr.rot[0].abs() > 3.2
-                || attr.rot[1].abs() > 3.2
-                || attr.rot[2].abs() > 3.2);
-        let rx = if locator_rot_corrupt { bone.rest_rotation[0] } else { bone.rest_rotation[0] + attr.rot[0] };
-        let ry = if locator_rot_corrupt { bone.rest_rotation[1] } else { bone.rest_rotation[1] + attr.rot[1] };
-        let rz = if locator_rot_corrupt { bone.rest_rotation[2] } else { bone.rest_rotation[2] + attr.rot[2] };
+        let [rx,ry,rz] = animated_rotation(bone, attr);
         if rx != 0.0 || ry != 0.0 || rz != 0.0 {
             let rot = euler_zyx([rx, ry, rz]);
             m = mat4_mul(&m, &rot);
@@ -1796,11 +1881,26 @@ pub fn draw_ytree_model(
     }
 
     // Render actual 3D held items directly in the character's animated right (main) & left (off) hands!
-    let draw_hand_item = |draw: &mut dyn BlockEntityDrawContext,
-                          stack: &ItemStack,
-                          hand: Option<(u8, Vec3, Mat4)>,
-                          ctx: ItemDisplayContext,
-                          is_left: bool| {
+    draw_hands(draw, [main_stack, off_stack], [right_hand, left_hand], g_idx == 8);
+    (true, state_name)
+}
+
+/// Keep the item transform identical for native and Blender-rendered players.
+pub(super) type Grip = (u8, Vec3, Mat4);
+pub(super) fn draw_hands(
+    draw: &mut dyn BlockEntityDrawContext,
+    stacks: [Option<&ItemStack>; 2],
+    grips: [Option<Grip>; 2],
+    twirl: bool,
+) {
+    for (i, (stack, hand)) in stacks.into_iter().zip(grips).enumerate() {
+        let Some(stack) = stack else { continue };
+        let is_left = i == 1;
+        let ctx = if is_left {
+            ItemDisplayContext::ThirdPersonLeftHand
+        } else {
+            ItemDisplayContext::ThirdPersonRightHand
+        };
         if let Some((_, pos, m)) = hand {
             // Column lengths of upper 3x3 of column-major Bedrock bone matrix m (`m[col][row]`)
             let c0 = (m[0][0] * m[0][0] + m[0][1] * m[0][1] + m[0][2] * m[0][2]).sqrt().max(1e-4);
@@ -1831,8 +1931,8 @@ pub fn draw_ytree_model(
             draw.rotate_about([0.0, 1.0, 0.0], 180.0, [0.0; 3]);
             draw.rotate_about([1.0, 0.0, 0.0], -90.0, [0.0; 3]);
             // Optional 3.8.0 Mace/Weapon Twirl flourish (`G` -> extra8/mace_twirl)!
-            if !is_left && g_idx == 8 {
-                let spin_deg = (time_sec * 420.0) % 360.0;
+            if !is_left && twirl {
+                let spin_deg = (draw.animation_time() as f32 * 21.0) % 360.0;
                 draw.rotate_about([1.0, 0.0, 0.0], spin_deg, [0.0; 3]);
             }
             draw.translate([if is_left { -0.02 } else { 0.02 }, 0.02, -0.04]);
@@ -1840,13 +1940,5 @@ pub fn draw_ytree_model(
             let _ = draw.item(stack, ctx, None, 0);
             draw.pop();
         }
-    };
-    if let Some(stack) = main_stack {
-        draw_hand_item(draw, stack, right_hand, ItemDisplayContext::ThirdPersonRightHand, false);
     }
-    if let Some(stack) = off_stack {
-        draw_hand_item(draw, stack, left_hand, ItemDisplayContext::ThirdPersonLeftHand, true);
-    }
-
-    (true, state_name)
 }

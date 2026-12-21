@@ -10,7 +10,7 @@ use mod_api::{
     ItemStack, KeyAction, KeyConflictContext, KeyRegistration, PlayerLoggedInEvent,
     RegisterClientCommandsEvent, RegisterCommandsEvent, Registrar, RegistrationContext,
     RenderArmEvent, RenderGuiPostEvent, RenderHandEvent, RenderPlayerPreEvent, RunModCommandEvent,
-    ScreenClosingEvent, ScreenMouseButtonPressedPreEvent, ScreenMouseScrolledPreEvent,
+    ScreenClosingEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenMouseScrolledPreEvent,
     ScreenRenderPostEvent, ServerHost, ServerTickEvent, SettingChangedEvent, SettingSpec, Text,
     UseAnimation,
 };
@@ -472,7 +472,7 @@ fn resolve_player_persona(name: &str, local: bool) -> usize {
 fn cycle_model(host: &mut dyn ClientHost) {
     let next = (PERSONA_IDX.load(Ordering::Relaxed) as usize + 1) % PERSONAS.len();
     PERSONA_IDX.store(next as u32, Ordering::Relaxed);
-    NAMED_ANIM_IDX.store(u32::MAX, Ordering::Relaxed);
+    blender_steve::resume(0);
     host.set_setting(ID, "persona", &next.to_string());
     let g = GESTURE_IDX.load(Ordering::Relaxed) as usize;
     sync_state_to_disk(next, g);
@@ -489,9 +489,8 @@ fn cycle_model(host: &mut dyn ClientHost) {
 }
 
 fn cycle_gesture(host: &mut dyn ClientHost) {
-    NAMED_ANIM_IDX.store(u32::MAX, Ordering::Relaxed);
     let next_g = (GESTURE_IDX.load(Ordering::Relaxed) as usize + 1) % GESTURES.len();
-    GESTURE_IDX.store(next_g as u32, Ordering::Relaxed);
+    blender_steve::resume(next_g);
     host.set_setting(ID, "gesture", &next_g.to_string());
     let p_idx = PERSONA_IDX.load(Ordering::Relaxed) as usize % PERSONAS.len();
     sync_state_to_disk(p_idx, next_g);
@@ -1007,8 +1006,7 @@ impl Hooks for YsmModelsMod {
             let _ = gui::open_ysm_gui(host);
             return Flow::Cancel;
         } else if cmd == "ysm_stop" {
-            NAMED_ANIM_IDX.store(u32::MAX, Ordering::Relaxed);
-            GESTURE_IDX.store(0, Ordering::Relaxed);
+            blender_steve::resume(0);
             let _ = host.chat_line(Text::literal("§b[YSM 3D]§r 已恢复自动动作状态机 (idle/walk/run/sneak/ride)"));
             return Flow::Cancel;
         } else if cmd == "ysm_anims" || cmd == "ysm_list" || cmd.starts_with("ysm_anims ") || cmd.starts_with("ysm_list ") {
@@ -1042,31 +1040,29 @@ impl Hooks for YsmModelsMod {
             let q = rest.trim();
             let p_idx = PERSONA_IDX.load(Ordering::Relaxed) as usize % PERSONAS.len();
             if q == "0" || q.eq_ignore_ascii_case("stop") || q.eq_ignore_ascii_case("auto") {
-                NAMED_ANIM_IDX.store(u32::MAX, Ordering::Relaxed);
-                GESTURE_IDX.store(0, Ordering::Relaxed);
+                blender_steve::resume(0);
                 let _ = host.chat_line(Text::literal("§b[YSM 3D]§r 已恢复自动动作状态机"));
                 return Flow::Cancel;
             }
             let ytrees = ytree_engine::get_ytree_models(&MODEL_SPECS);
             if let Some(Some(ytree)) = ytrees.get(p_idx % ytrees.len()) {
-                if let Some((idx, name)) = ytree.find_animation(q) {
-                    NAMED_ANIM_IDX.store(idx as u32, Ordering::Relaxed);
-                    if let Ok(mut s) = NAMED_ANIM_LABEL.get_or_init(|| Mutex::new(String::new())).lock() {
-                        *s = name.to_string();
-                    }
-                    let _ = host.chat_line(Text::literal(format!(
-                        "§b[YSM 动画播放]§r §e{}§r -> §a#{}: {}§r (输入 §b/ysm_stop§r 恢复自动)",
-                        PERSONAS[p_idx].short_title,
-                        idx + 1,
-                        name
-                    )));
+                if let Some((idx, _)) = ytree.find_animation(q) {
+                    let msg = match blender_steve::select(idx) {
+                        Ok(label) => format!(
+                            "§b[YSM 动画播放]§r §e{}§r -> §a{label}§r (输入 §b/ysm_stop§r 恢复自动)",
+                            PERSONAS[p_idx].short_title,
+                        ),
+                        Err(e) => format!("§c[YSM] {e}"),
+                    };
+                    let _ = host.chat_line(Text::literal(msg));
                     return Flow::Cancel;
                 }
             }
-            if let Ok(idx) = q.parse::<usize>() {
-                NAMED_ANIM_IDX.store(u32::MAX, Ordering::Relaxed);
-                let g = idx % GESTURES.len();
-                GESTURE_IDX.store(g as u32, Ordering::Relaxed);
+            if let Ok(idx) = q.parse::<usize>()
+                && idx < GESTURES.len()
+                && ytrees.get(p_idx).and_then(Option::as_ref).is_none() {
+                let g = idx;
+                blender_steve::resume(g);
                 host.set_setting(ID, "gesture", &g.to_string());
                 sync_state_to_disk(p_idx, g);
                 let _ = host.chat_line(Text::literal(format!(
@@ -1265,8 +1261,10 @@ impl Hooks for YsmModelsMod {
     fn setting_changed(&self, host: &mut dyn ClientHost, _event: &mut SettingChangedEvent<'_>) {
         let p_idx = host.setting_choice("persona").unwrap_or(0) as usize % PERSONAS.len();
         let g_idx = host.setting_choice("gesture").unwrap_or(0) as usize % GESTURES.len();
-        PERSONA_IDX.store(p_idx as u32, Ordering::Relaxed);
-        GESTURE_IDX.store(g_idx as u32, Ordering::Relaxed);
+        if PERSONA_IDX.load(Ordering::Relaxed) != p_idx as u32 || GESTURE_IDX.load(Ordering::Relaxed) != g_idx as u32 {
+            PERSONA_IDX.store(p_idx as u32, Ordering::Relaxed);
+            blender_steve::resume(g_idx);
+        }
         ARMOR_AUTO_HIDE.store(host.setting_choice("armor_auto_hide").unwrap_or(0), Ordering::Relaxed);
         FIRST_PERSON_ARM.store(host.setting_choice("first_person_arm").unwrap_or(0), Ordering::Relaxed);
         HUD_OVERLAY.store(host.setting_choice("hud_overlay").unwrap_or(0), Ordering::Relaxed);
@@ -1315,6 +1313,7 @@ impl Hooks for YsmModelsMod {
     }
 
     fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
+        gui::flush_close(host);
         // Upload the hot-loaded model's texture into the shared mod_image slot once,
         // right after /ysm_hot marks it pending. Render then uses "horizon/modimage".
         if HOT_UPLOAD_PENDING.swap(false, Ordering::Relaxed) {
@@ -1401,7 +1400,7 @@ impl Hooks for YsmModelsMod {
                             let p_clamped = p_idx % PERSONAS.len();
                             let g_clamped = g_idx % GESTURES.len();
                             PERSONA_IDX.store(p_clamped as u32, Ordering::Relaxed);
-                            GESTURE_IDX.store(g_clamped as u32, Ordering::Relaxed);
+                            blender_steve::resume(g_clamped);
                             sync_state_to_disk(p_clamped, g_clamped);
                             let _ = host.chat_line(Text::literal(format!(
                                 "§b[Lilyco Web GUI]§r 已实时切换 YSM 3D 模型 -> §e{}",
@@ -1841,10 +1840,6 @@ impl Hooks for YsmModelsMod {
         // 蓝色鲸鱼娘整体明显偏大 -> 整体再缩；其余“娘”系整体接近正常，只有头偏大 -> 只缩 Head 骨骼。
         let persona = &PERSONAS[p_idx % PERSONAS.len()];
         let pct = (RENDER_SCALE_PCT.load(Ordering::Relaxed) as f32 / 100.0).clamp(0.3, 3.0);
-        if event.who.local && blender_steve::draw(event.draw, &anim_state, pct) {
-            event.cancelled = true;
-            return Flow::Continue;
-        }
         // 尺寸来自原版 ysm.json 的 width_scale/height_scale：bake 已归一化到 1.8m，
         // 因此运行时系数 = height_scale / baked_scale，还原作者的绝对尺寸。
         let title_bonus = 1.0f32;
@@ -1860,6 +1855,21 @@ impl Hooks for YsmModelsMod {
         let off_item_id = off_stack
             .as_ref()
             .and_then(|s| mod_api::__private::item_key_id(s.item()));
+        if event.who.local {
+            let live = blender_steve::Live {
+                frame: ytree_engine::PlayerFrame {
+                    player: event.player, st: &anim_state, gesture: g_idx,
+                    items: [main_item_id.as_deref(), off_item_id.as_deref()],
+                },
+                source: ytrees.get(p_idx).and_then(Option::as_ref),
+                named: named_idx,
+                stacks: [main_stack.as_ref(), off_stack.as_ref()],
+            };
+            if blender_steve::draw(event.draw, live, pct) {
+                event.cancelled = true;
+                return Flow::Continue;
+            }
+        }
         event.draw.push();
         event.draw.scale(s);
         let drew = if !hot_active && let Some(Some(ytree)) = ytrees.get(p_idx % ytrees.len()) {
@@ -1996,6 +2006,16 @@ impl Hooks for YsmModelsMod {
 
     fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
         gui::render_ysm_gui(host, event);
+    }
+
+    fn screen_key_pressed_pre(
+        &self, host: &dyn ClientHost, event: &mut ScreenKeyPressedPreEvent<'_>,
+    ) -> Flow {
+        if host.mod_screen() == Some(ID) && gui::key_pressed(event.key, event.repeat, event.screen.rect[3]) {
+            event.cancelled = true;
+            return Flow::Cancel;
+        }
+        Flow::Continue
     }
 
     fn screen_mouse_button_pressed_pre(

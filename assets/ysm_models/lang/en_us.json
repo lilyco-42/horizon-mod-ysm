@@ -3,5 +3,17 @@
   "key.ysm_models.switch_model": "YSM Engine: Switch 3D Character Model (Y)",
   "ysm_models.hud.synced": "YSM multiplayer state synchronized",
   "ysm_models.setting.gesture": "Active Idle Gesture",
-  "ysm_models.setting.persona": "Active Persona Preset"
+  "ysm_models.setting.persona": "Active Persona Preset",
+  "key.ysm_models.cycle_model": "Switch avatar / motion source",
+  "key.ysm_models.cycle_gesture": "Cycle gestures",
+  "key.ysm_models.open_gui": "Open motion panel",
+  "ysm_models.panel.source": "Blender · YSM source",
+  "ysm_models.panel.keep": "Keep current avatar",
+  "ysm_models.panel.preview": "YSM 3D preview",
+  "ysm_models.panel.switch": "Select model",
+  "ysm_models.panel.library": "Motions",
+  "ysm_models.panel.play": "Scroll · Click to play",
+  "ysm_models.panel.active": "Auto active",
+  "ysm_models.panel.auto": "Resume auto",
+  "ysm_models.panel.close": "O or Esc to close"
 }
