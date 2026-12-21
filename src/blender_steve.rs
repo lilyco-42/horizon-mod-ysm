@@ -1,5 +1,6 @@
 //! Opt-in local avatar. Blender bakes constraints into world-space skin matrices.
 use crate::ytree_engine::PlayerAnimState;
+use crate::ytree_engine::retarget::{self, Joint};
 use mod_api::BlockEntityDrawContext;
 use serde_json::Value;
 use std::{collections::BTreeMap, io::Read, sync::Mutex};
@@ -9,6 +10,7 @@ type Matrix = [f32; 12];
 type Point = [f32; 3];
 struct Vertex(Point, Vec<(usize, f32)>);
 struct Avatar {
+    joints: Vec<Joint>,
     vertices: Vec<Vertex>,
     faces: Vec<[usize; 4]>,
     clips: BTreeMap<String, (f32, Vec<Vec<Matrix>>)>,
@@ -35,6 +37,24 @@ impl Avatar {
             if i >= 256 || bones.insert(b[0].as_str()?.to_owned(), i).is_some() {
                 return None;
             }
+        }
+        let mut joints = Vec::new();
+        for b in data["bones"].as_array()? {
+            let parent = b[1].as_str()?;
+            let parent = if parent.is_empty() {
+                None
+            } else {
+                Some(*bones.get(parent)?)
+            };
+            let pivot: Point = serde_json::from_value(b[2].clone()).ok()?;
+            if !pivot.into_iter().all(valid) {
+                return None;
+            }
+            joints.push(Joint {
+                name: b[0].as_str()?.to_owned(),
+                parent,
+                pivot,
+            });
         }
         let mut vertices = Vec::new();
         let (mut floor, mut top) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -95,6 +115,7 @@ impl Avatar {
             }
         }
         Some(Self {
+            joints,
             points: vec![[0.; 3]; vertices.len()],
             vertices,
             faces,
@@ -173,9 +194,27 @@ pub fn command(arg: &str) -> Result<String, String> {
         return Ok("Blender OFF".into());
     }
     if arg.is_empty() {
-        return Ok("/ysm_blender load | list | play <name> | auto | off".into());
+        return Ok("/ysm_blender load | ysm <name> | list | play <name> | auto | off".into());
     }
     let a = slot.as_mut().ok_or("请先 /ysm_blender load")?;
+    if let Some(query) = arg.strip_prefix("ysm ") {
+        let trees = crate::ytree_engine::get_ytree_models(&crate::MODEL_SPECS);
+        let idx = crate::PERSONA_IDX.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        let model = trees
+            .get(idx)
+            .and_then(Option::as_ref)
+            .ok_or("YSM source unavailable")?;
+        let (id, name) = model
+            .find_animation(query)
+            .ok_or("Unknown animation: /ysm_anims")?;
+        let motion = retarget::bake(model, id, &a.joints)
+            .ok_or("No usable rotation tracks or unsupported rig/duration")?;
+        let key = "@ysm".to_string();
+        a.clips.insert(key.clone(), (motion.fps, motion.frames));
+        a.manual = Some(key);
+        a.start = f64::INFINITY;
+        return Ok(format!("YSM → Blender: {name} ({} joints)", motion.mapped));
+    }
     if arg == "list" {
         return Ok(a.clips.keys().cloned().collect::<Vec<_>>().join(", "));
     }
