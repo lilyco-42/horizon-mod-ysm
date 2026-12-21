@@ -1,0 +1,33 @@
+name: Horizon native
+on: [pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      SDK: 0a875da91dbb0fdcb7ba8c42c11341aa229af51a
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Fetch pinned client SDK
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          mkdir sdk
+          for part in api runtime; do
+            curl -fsSL --retry 3 "https://github.com/horizon-rust/horizon/releases/download/sdk-$SDK/$part-$TARGET.tar.xz" -o "$part.tar.xz"
+          done
+          echo '1e2c1c1efdb87752594d14c250cdfa4d0bf63614dd418b9f0f5633761eaa5567  api.tar.xz' | sha256sum -c
+          echo 'e835303d298db31b7275d87932f3673232bf8a89892d2ecb5e84f1a8c0a9e482  runtime.tar.xz' | sha256sum -c
+          tar -xf api.tar.xz -C sdk
+          tar -xf runtime.tar.xz -C sdk
+      - name: Compile and test native plugin
+        run: bash tools/native-ci.sh "$PWD/sdk"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ysm-linux
+          path: dist/
+          if-no-files-found: error
