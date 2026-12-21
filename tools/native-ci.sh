@@ -17,8 +17,8 @@ export LD_LIBRARY_PATH="$sdk/deps:$(rustc --print target-libdir)"
 export RUSTFLAGS="-C prefer-dynamic"
 args=(-L "dependency=$sdk/deps" -L "dependency=$sdk/host" --extern "mod_api=$sdk/deps/libmod_api.so" --extern "mod_vocab=$sdk/deps/libmod_vocab.so" -C link-arg=-Wl,--disable-new-dtags -C 'link-arg=-Wl,-rpath,$ORIGIN')
 cargo rustc --release --target "$TARGET" --lib -- "${args[@]}"
-cargo rustc --profile test --target "$TARGET" --lib -- "${args[@]}" --test -o "$PWD/check-native"
-testbin=$(find . -maxdepth 1 -type f -name 'check-native*' -executable | head -1)
+cargo rustc --profile test --message-format=json-render-diagnostics --target "$TARGET" --lib -- "${args[@]}" > test-build.jsonl
+testbin=$(jq -er 'select(.reason=="compiler-artifact" and .profile.test and .executable!=null) | .executable' test-build.jsonl)
 "$testbin"
 mkdir dist
 cp "target/$TARGET/release/libmod_ysm_models.so" dist/
