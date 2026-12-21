@@ -1,3 +1,4 @@
+mod blender_steve;
 mod embedded_models;
 mod gui;
 mod hotload;
@@ -922,6 +923,7 @@ impl Hooks for YsmModelsMod {
         event.commands.push(Command::new("ysm_next"));
         event.commands.push(Command::new("ysm_gesture"));
         event.commands.push(Command::new("ysm_scale"));
+        event.commands.push(Command::new("ysm_blender"));
         event.commands.push(Command::new("ysm_play"));
         event.commands.push(Command::new("ysm_action"));
         event.commands.push(Command::new("ysm_anims"));
@@ -943,6 +945,11 @@ impl Hooks for YsmModelsMod {
 
     fn command(&self, host: &mut dyn ClientHost, event: &mut CommandEvent<'_>) -> Flow {
         let cmd = event.command.trim();
+        if cmd == "ysm_blender" || cmd.starts_with("ysm_blender ") {
+            let msg = blender_steve::command(cmd["ysm_blender".len()..].trim());
+            let _ = host.chat_line(Text::literal(msg.unwrap_or_else(|e| format!("Blender: {e}"))));
+            return Flow::Cancel;
+        }
         if cmd == "ysm" || cmd == "ysm status" {
             let p_idx = PERSONA_IDX.load(Ordering::Relaxed) as usize % PERSONAS.len();
             let g_idx = GESTURE_IDX.load(Ordering::Relaxed) as usize % GESTURES.len();
@@ -1834,6 +1841,10 @@ impl Hooks for YsmModelsMod {
         // 蓝色鲸鱼娘整体明显偏大 -> 整体再缩；其余“娘”系整体接近正常，只有头偏大 -> 只缩 Head 骨骼。
         let persona = &PERSONAS[p_idx % PERSONAS.len()];
         let pct = (RENDER_SCALE_PCT.load(Ordering::Relaxed) as f32 / 100.0).clamp(0.3, 3.0);
+        if event.who.local && blender_steve::draw(event.draw, &anim_state, pct) {
+            event.cancelled = true;
+            return Flow::Continue;
+        }
         // 尺寸来自原版 ysm.json 的 width_scale/height_scale：bake 已归一化到 1.8m，
         // 因此运行时系数 = height_scale / baked_scale，还原作者的绝对尺寸。
         let title_bonus = 1.0f32;

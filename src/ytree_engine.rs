@@ -2,6 +2,7 @@
 //! + `YesSteveModel/AnimationRegister.java` state machine + 17-slot `.yanim` clip player
 //! + hierarchical bone-tree procedural fallback for models with empty locomotion/gesture stubs.
 
+pub(crate) mod retarget;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
