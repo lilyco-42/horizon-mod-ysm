@@ -3,5 +3,17 @@
   "key.ysm_models.switch_model": "YSM 角色引擎：打开/切换 3D 角色模型 (Y)",
   "ysm_models.hud.synced": "YSM 多人模型状态已同步",
   "ysm_models.setting.gesture": "当前待机动作",
-  "ysm_models.setting.persona": "当前角色预设"
+  "ysm_models.setting.persona": "当前角色预设",
+  "key.ysm_models.cycle_model": "切换角色 / 动作源",
+  "key.ysm_models.cycle_gesture": "切换预设动作",
+  "key.ysm_models.open_gui": "打开动作面板",
+  "ysm_models.panel.source": "Blender · YSM 动作源",
+  "ysm_models.panel.keep": "切换来源，保留外观",
+  "ysm_models.panel.preview": "YSM 3D 模型预览",
+  "ysm_models.panel.switch": "点击切换实时预览",
+  "ysm_models.panel.library": "动作库",
+  "ysm_models.panel.play": "滚轮翻页 · 点击播放",
+  "ysm_models.panel.active": "自动动作已启用",
+  "ysm_models.panel.auto": "恢复自动动作",
+  "ysm_models.panel.close": "按 O 或 ESC 关闭预览"
 }

@@ -14,14 +14,28 @@ Caps: 32 MiB JSON, 30k vertices, 20k triangles, 256 bones, four influences per v
 Build with the repository's Horizon SDK. Public builds skip missing optional bakes;
 supply ytrees/, yanims/ and baked_models/ before building for full legacy content.
 With ysm_models enabled, put the file under the game working directory at
-horizon-mods/.horizon-mod-data/ysm_models/blender.json (back up an existing file first).
+player_models/blender.json (back up an existing file first).
 In third person use /ysm_blender load, /ysm_blender list, /ysm_blender play walk,
  /ysm_blender auto or /ysm_blender off. A failed reload keeps the previous avatar.
 Auto maps idle, walk, run, ride, swim, climb, sleep, jump, sneak, fly,
 swing_mainhand and swing_offhand, falling back to idle then rest.
 
-Test: BLENDER_DEMO="$PWD/blender.json" cargo test blender_steve -- --include-ignored
+### V3 motion rig
 
-Local player only. CPU matrix interpolation, loop playback, one tinted quad per triangle.
-No UV image textures, PBR, cloth simulation, item sockets or network sync.
+To upgrade the unanimated 19-joint V3 rig, use a new output filename for each step:
+
+    blender -b Satou-Rig.blend --python-exit-code 1 -P tools/blender_steve/refit_v3.py -- Satou-Motion.blend
+    tools/blender_steve/build.sh Satou-Motion.blend blender.json --demo
+
+The migration is specific to this V3 rest pose and group layout. It adds
+Spine, Pelvis, paired Blink, Pupil, Hem and HandLocator controls, plus Smile
+and MouthOpen. The original remains untouched. Generic rigs do not need
+this migration; export their existing Actions as above. The live solver
+matches Root, Waist, Body, Head, Skirt, HairBack, HairEnds, and Left / Right
+prefixes on Arm, ForeArm, Hand, Leg, LowerLeg and Foot.
+See the [binding guide](../../docs/blender-retarget.md) for controls, motion
+source paths, coverage limits and test instructions.
+
+Local player only. CPU skinning, one tinted quad per triangle.
+No UV image textures, PBR, cloth simulation or network sync.
 Verify orientation, frame time, sprite availability and lighting in the target client before release.

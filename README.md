@@ -1,8 +1,9 @@
-# horizon-mod-ysm (`ysm_models` v4.0.2)
+# horizon-mod-ysm (`ysm_models` v4.3.0)
 
 Standalone **Horizon** native mod delivering a 1:1 Rust port of **Yes Steve Model** (`YesSteveModel-Native` + `YesSteveModel`, Apache-2.0).
 
 ## Features
+- [Live Blender avatar binding](docs/blender-retarget.md): use the O panel, YSM clips, automatic motion and two hand sockets on a local skinned mesh
 - Hierarchical bone-tree renderer (`euler_zyx`, `PoseStack`, `ModelState`, Bedrock `(-X, +Y, -Z)` Euler convention)
 - 30-slot `.yanim` player (`idle / walk / run / sneak / jump / ride / swim / extra0..7 / arm.animation.json`)
 - Real 3D held-item rendering in both hands (`ThirdPersonRightHand` / `ThirdPersonLeftHand`)
