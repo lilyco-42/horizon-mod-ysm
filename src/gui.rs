@@ -208,6 +208,11 @@ pub fn handle_mouse_click(
     for i in 0..PERSONAS.len() {
         let rect = [lx + 6.0, cy, LEFT_W - 12.0, ROW_H - 2.0];
         if hit(mx, my, rect) {
+            if let Err(err) = crate::blender_steve::panel_select(None) {
+                eprintln!("Blender: {err}");
+                event.cancelled = true;
+                return true;
+            }
             PERSONA_IDX.store(i as u32, Ordering::Relaxed);
             NAMED_ANIM_IDX.store(u32::MAX, Ordering::Relaxed);
             ANIM_SCROLL.store(0, Ordering::Relaxed);
@@ -223,6 +228,11 @@ pub fn handle_mouse_click(
     let rx = (sw - RIGHT_W - MARGIN).max(LEFT_W + 40.0);
     let auto_rect = [rx + 6.0, MARGIN + 34.0, RIGHT_W - 12.0, ROW_H - 2.0];
     if hit(mx, my, auto_rect) {
+        if let Err(err) = crate::blender_steve::panel_select(None) {
+            eprintln!("Blender: {err}");
+            event.cancelled = true;
+            return true;
+        }
         NAMED_ANIM_IDX.store(u32::MAX, Ordering::Relaxed);
         GESTURE_IDX.store(0, Ordering::Relaxed);
         event.cancelled = true;
@@ -245,6 +255,11 @@ pub fn handle_mouse_click(
         let Some(&name) = anims.get(idx) else { break };
         let rect = [rx + 6.0, list_y + row as f32 * ROW_H, RIGHT_W - 12.0, ROW_H - 2.0];
         if hit(mx, my, rect) {
+            if let Err(err) = crate::blender_steve::panel_select(Some(idx)) {
+                eprintln!("Blender: {name}: {err}");
+                event.cancelled = true;
+                return true;
+            }
             NAMED_ANIM_IDX.store(idx as u32, Ordering::Relaxed);
             if let Ok(mut s) = NAMED_ANIM_LABEL.get_or_init(|| std::sync::Mutex::new(String::new())).lock() {
                 *s = name.to_string();

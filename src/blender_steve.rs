@@ -168,6 +168,16 @@ impl Avatar {
         }
     }
 }
+pub(crate) fn panel_select(index: Option<usize>) -> Result<(), String> {
+    if ACTIVE.lock().map_err(|_| "播放器不可用")?.is_none() {
+        return Ok(());
+    }
+    match index {
+        Some(i) => command(&format!("ysm {}", i + 1)),
+        None => command("auto"),
+    }.map(|_| ())
+}
+
 pub fn command(arg: &str) -> Result<String, String> {
     let loaded = if arg == "load" {
         let mut bytes = Vec::new();
