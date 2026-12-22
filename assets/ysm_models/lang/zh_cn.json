@@ -12,6 +12,7 @@
   "ysm_models.panel.preview": "YSM 3D 模型预览",
   "ysm_models.panel.switch": "点击切换实时预览",
   "ysm_models.panel.library": "动作库",
+  "ysm_models.panel.builtin": "内置",
   "ysm_models.panel.play": "滚轮翻页 · 点击播放",
   "ysm_models.panel.active": "自动动作已启用",
   "ysm_models.panel.auto": "恢复自动动作",

@@ -1,4 +1,4 @@
-# Live YSM binding for Blender avatars (4.3)
+# Live YSM binding for Blender avatars (4.3.1)
 
 ## Use
 
@@ -13,7 +13,7 @@ before launch. The public package does not contain the reference assets.
 
 1. In a world use `/ysm_blender load`. A bad reload leaves the previous mesh in place.
 2. Press **O** or run `/ysm_gui`. Choose a motion source on the left and an
-   animation on the right. Scroll, use ↑/↓ to step, Enter to restart, Home to
+   animation on the right. Scroll, use ↑/↓ to step, Enter to restart, End for the last row and Home to
    return to automatic movement. O or Esc closes the panel.
 3. `/ysm_anims walk` lists candidates. `/ysm_play walk`, `/ysm_action walk`,
    `/ysm_blender ysm walk` and a panel click share a single selection and clock.
@@ -25,6 +25,36 @@ before launch. The public package does not contain the reference assets.
    `/ysm_stop`, `/ysm_play auto` and `/ysm_blender auto` restore automatic playback.
 5. Native Blender Actions are separate: `/ysm_blender list` and
    `/ysm_blender play walk`. `/ysm_blender off` returns to the ordinary renderer.
+
+## Water playback and timing
+
+**Goal.** Keep the player's current water posture, actual limb motion and preview
+selection in agreement. A slot number alone is not an animation name.
+
+- On the local client, water contact plus the short swim pose triggers `swim`.
+  Standing in deep water uses `swim_stand`; shallow ground contact, gliding,
+  mounting, sleeping and creative flight are not swimming. In the pool, hold
+  forward, then sprint while submerged. Release both to tread. Walk out to resume land motion.
+- In the O panel inspect `/ysm_anims swim` results using the same IDs as
+  `/ysm_play swim` and `/ysm_action swim_stand`. Moving, jumping, sneaking or
+  changing water state in gameplay releases a manual preview. On dry land the
+  standing camera previews a prone swim with a render-only vertical offset.
+- **Design.** Prefer exact, case-insensitive YSM names; for stroke, accept a
+  moving legacy slot 29 only if it is not a duplicate of a differently named
+  action. The regression fixture had `fly` there. Synthesize only missing
+  cycles for a rig with a usable root, head, arms and legs. Append them after the
+  original IDs, mark them built-in and exclude them from authored coverage.
+  The 89-entry fixture therefore has 91 playable rows, with two 15-track
+  supplements. This does not mean that all 89 source clips are fully mapped.
+- Loops start on state entry. The built-in stroke lasts 1.2 s (24 intervals),
+  tread 1.6 s (32 intervals). YSM includes the closing key; looping Blender
+  JSON does not. Blend across the waterline for 0.16 s, not on every stroke
+  frame. Passive held items follow the hands. Active use, swings, damage
+  and death still have their own layers or priority.
+- `/ysm_blender play swim` explicitly requests a baked native Action, **not**
+  the YSM library. It needs that Action in `blender.json`. Rigid native
+  keys interpolate around their rest pivot; non-rigid keys retain affine
+  scale. Neither this nor local prediction transmits the avatar to other clients.
 
 ## What is bound
 
@@ -75,6 +105,9 @@ the ten local source pairs. Run the generated test binary with
 - `skin.tsv`: every authored frame for the local 89-clip regression fixture,
   with active/bound tracks, vertical bounds, maximum displacement from the
   first frame and from neutral. Distances are in game blocks at 100% scale.
+- `water.tsv`: bilateral hand and foot displacement, prone/upright spine
+  checks and bound/active water tracks for each available rig. Built-ins
+  additionally check the skinned floor before any contact correction.
 
 Inspect the resulting in-game pose as well as these numbers. The private V3
 fixture and its animations are not part of the repository.

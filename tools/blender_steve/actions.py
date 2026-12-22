@@ -1,4 +1,4 @@
-"""Blender 4.2: blender -b rig.blend --python-exit-code 1 -P actions.py -- model.json [--demo]
+"""Blender 4.2 / 5.0: blender -b rig.blend --python-exit-code 1 -P actions.py -- model.json [--demo] [--fps N]
 
 Export matching Actions and isolated NLA tracks with evaluated constraints.
 Run in a fresh background process; no changes saved to the Blender file.
@@ -80,11 +80,39 @@ def demo(rig):
         yield act
 
 
+def bone_actions(rig, actions):
+    """Select the actual rig slot. A second object's keys must not set our period."""
+    paths = tuple(b.path_from_id() + '.' for b in rig.pose.bones)
+    for act in actions:
+        if not hasattr(act, 'slots'):  # Blender 4.2 legacy actions
+            if act.id_root == 'OBJECT' and any(f.data_path.startswith(paths) for f in act.fcurves):
+                yield act, None, act.frame_range
+            continue
+        matches = []
+        for slot in act.slots:
+            if slot.target_id_type != 'OBJECT':
+                continue
+            ranges = [curve.range() for layer in act.layers for strip in layer.strips
+                      if strip.type == 'KEYFRAME' and (bag := strip.channelbag(slot))
+                      for curve in bag.fcurves if curve.data_path.startswith(paths)]
+            if ranges:
+                interval = (min(r[0] for r in ranges), max(r[1] for r in ranges))
+                matches.append((act, slot, interval))
+        if len(matches) > 1:
+            matches = [m for m in matches if m[1].name_display == rig.name]
+            if len(matches) != 1:
+                raise ValueError(f'{act.name}: ambiguous armature slots; split the Action')
+        yield from matches
+
+
 def main():
     args = argparse.ArgumentParser()
     args.add_argument('file', type=Path)
     args.add_argument('--demo', action='store_true')
+    args.add_argument('--fps', type=int, default=FPS, metavar='1..60')
     opts = args.parse_args(sys.argv[sys.argv.index('--')+1:])
+    if not 1 <= opts.fps <= 60:
+        args.error('--fps must be in 1..60')
     data = json.loads(opts.file.read_text())
     scene = bpy.context.scene
     rig, = [o for o in scene.objects if o.type == 'ARMATURE']
@@ -99,9 +127,17 @@ def main():
         label = label.strip().lower()
         if not label or label in clips:
             raise ValueError('Empty or duplicate clip: '+label)
-        count = max(1, round((end-start)*FPS/rate))
-        if count > 240:
-            raise ValueError(f'{label}: split clips longer than 20 seconds')
+        seconds = (end - start) / rate
+        if not 0 <= seconds <= 20:
+            raise ValueError(f'{label}: expected 0..20 seconds; split longer clips')
+        # A positive loop needs two distinct samples and the runtime
+        # accepts 1..120 Hz. A zero-span key is a static pose.
+        if 0 < seconds < 1 / 60 - 1e-8:
+            raise ValueError(f'{label}: action shorter than 1/60 second')
+        count = max(2, math.ceil(seconds), round(seconds * opts.fps)) if seconds else 1
+        # The end is the start of the next cycle. Preserve that time even
+        # when a 1.2s stroke rounds from 14.4 to 14 samples at 12 Hz.
+        fps = min(120, count / seconds) if seconds else opts.fps
         frames = []
         for j in range(count):
             t = start + (end-start)*j/count
@@ -112,7 +148,7 @@ def main():
                 m = obj.matrix_world @ obj.pose.bones[n].matrix @ base
                 frame.append([round(m[r][k], 7) for r in range(3) for k in range(4)])
             frames.append(frame)
-        clips[label] = dict(fps=FPS, frames=frames)
+        clips[label] = dict(fps=fps, frames=frames)
 
     def reset():
         ad.action = None
@@ -120,16 +156,13 @@ def main():
         for b in rig.pose.bones:
             b.matrix_basis = Matrix.Identity(4)
 
-    if opts.demo:
-        acts = list(demo(rig))
-    else:
-        acts = [a for a in bpy.data.actions if a.id_root == 'OBJECT'
-                and any(f.data_path.startswith(b.path_from_id()+'.')
-                        for b in rig.pose.bones for f in a.fcurves)]
-    for a in acts:
+    candidates = list(demo(rig)) if opts.demo else bpy.data.actions
+    for act, slot, interval in bone_actions(rig, candidates):
         reset()
-        ad.action = a
-        sample(a.name, *a.frame_range)
+        ad.action = act
+        if slot is not None:
+            ad.action_slot = slot
+        sample(act.name, *interval)
     for track in ad.nla_tracks:
         track.is_solo = False
         track.mute = True

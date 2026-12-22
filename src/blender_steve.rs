@@ -82,6 +82,9 @@ pub(crate) fn select(i: usize) -> Result<String, String> {
     let name = src.animation_name(i).ok_or("动作编号无效")?;
     let mut active = ACTIVE.lock().map_err(|_| "播放器不可用")?;
     let mut message = format!("#{}: {name}", i + 1);
+    if src.is_water_fallback(i) {
+        message.push_str(" · 内置水中动作");
+    }
     if let Some(a) = active.as_mut() {
         a.bind(src);
         let c = a
@@ -100,7 +103,12 @@ pub(crate) fn select(i: usize) -> Result<String, String> {
             message.push_str(" · Blender 同名动作");
         } else {
             a.play = Playback::default();
-            message.push_str(&format!(" · 源轨道 {}/{}", c.bound, c.active));
+            let label = if src.is_water_fallback(i) {
+                "绑定"
+            } else {
+                "源轨道"
+            };
+            message.push_str(&format!(" · {label} {}/{}", c.bound, c.active));
         }
     }
     publish(Some((i, name)), 0);
@@ -127,6 +135,16 @@ pub(crate) fn status() -> Option<String> {
             "Blender".into()
         } else {
             "自动 · 本地".into()
+        }
+    } else if a
+        .bridge
+        .as_ref()
+        .is_some_and(|b| b.source.is_builtin_motion(name))
+    {
+        if id == u32::MAX as usize {
+            "自动 · 内置".into()
+        } else {
+            "内置".into()
         }
     } else if let Some(c) = a.bridge.as_ref().and_then(|b| b.binding.clips.get(id)) {
         format!("源轨道 {}/{}", c.bound, c.active)
@@ -195,6 +213,8 @@ pub fn command(arg: &str) -> Result<String, String> {
         let src = source().ok_or("当前动作源不可用")?;
         a.bind(src);
         let clips = &a.bridge.as_ref().ok_or("动作未载入")?.binding.clips;
+        let added = clips.len() - src.authored_count();
+        let clips = &clips[..src.authored_count()];
         let available = clips.iter().filter(|c| c.bound > 0).count();
         let complete = clips
             .iter()
@@ -203,7 +223,7 @@ pub fn command(arg: &str) -> Result<String, String> {
         let tracks: usize = clips.iter().map(|c| c.active).sum();
         let bound: usize = clips.iter().map(|c| c.bound).sum();
         return Ok(format!(
-            "{} 骨骼 · 有绑定 {available}/{} · 全轨匹配 {complete} · 源轨道 {bound}/{tracks}",
+            "{} 骨骼 · 有绑定 {available}/{} · 全轨匹配 {complete} · 源轨道 {bound}/{tracks} · 补充 {added}",
             a.asset.joints.len(),
             clips.len()
         ));
@@ -243,6 +263,14 @@ pub fn draw(draw: &mut dyn BlockEntityDrawContext, live: Live<'_>, pct: f32) -> 
         return false;
     };
     let (state, borrowed) = a.sample(live, draw.animation_time() * 0.05, pct);
+    // Manual inspection on land uses the standing camera, 1.22 blocks
+    // above the swim camera. Frame the whole stroke (including held items)
+    // without changing the pose matrices, player position or swim height.
+    let preview = state == "custom" && a.play.current == "swim" && !live.frame.st.swimming;
+    if preview {
+        draw.push();
+        draw.translate([0., 0.65, 0.]);
+    }
     for &[i, j, k, color] in &a.asset.mesh.faces {
         let p = &a.skin.points;
         if !draw.quad(
@@ -251,6 +279,9 @@ pub fn draw(draw: &mut dyn BlockEntityDrawContext, live: Live<'_>, pct: f32) -> 
             [7.9, 7.9, 8.1, 8.1],
             color as u32,
         ) {
+            if preview {
+                draw.pop();
+            }
             return false;
         }
     }
@@ -258,6 +289,9 @@ pub fn draw(draw: &mut dyn BlockEntityDrawContext, live: Live<'_>, pct: f32) -> 
         let binding = a.bridge.as_ref().filter(|_| borrowed).map(|b| &b.binding);
         let grips = a.skin.grips(&a.asset, binding, pct);
         ytree_engine::draw_hands(draw, live.stacks, grips, state == "extra8/mace_twirl");
+    }
+    if preview {
+        draw.pop();
     }
     crate::LIVE_STATE_IDX.store(crate::state_name_to_idx(state), Relaxed);
     true
@@ -268,10 +302,12 @@ fn player_state(s: &PlayerAnimState) -> &'static str {
         "sleep"
     } else if s.riding || s.in_boat {
         "ride"
-    } else if s.swimming {
-        "swim"
     } else if s.elytra_flying || s.creative_flying {
         "fly"
+    } else if s.swimming {
+        "swim"
+    } else if s.in_water {
+        "swim_stand"
     } else if s.climbing {
         "climb"
     } else if s.main_swinging {

@@ -3,6 +3,7 @@
 //! + hierarchical bone-tree procedural fallback for models with empty locomotion/gesture stubs.
 
 pub(crate) mod retarget;
+pub(crate) mod water;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -255,6 +256,7 @@ struct TreeBone {
     quads: Vec<TreeQuad>,
 }
 
+#[derive(PartialEq)]
 struct AnimTrack {
     bone_index: usize,
     flags: u8,
@@ -263,6 +265,7 @@ struct AnimTrack {
     scale: Vec<Vec3>,
 }
 
+#[derive(PartialEq)]
 struct AnimSlot {
     loop_mode: u8,
     length: f32,
@@ -278,7 +281,7 @@ struct NamedLookup {
     boat: Option<usize>,
     elytra_fly: Option<usize>,
     fly: Option<usize>,
-    swim_stand: Option<usize>,
+    water: water::Library,
     ladder_up: Option<usize>,
     ladder_down: Option<usize>,
     ladder_stillness: Option<usize>,
@@ -324,7 +327,7 @@ impl NamedLookup {
             boat: find(&["boat"]),
             elytra_fly: find(&["elytra_fly", "elytra"]),
             fly: find(&["fly"]),
-            swim_stand: find(&["swim_stand"]),
+            water: water::Library::default(),
             ladder_up: find(&["ladder_up", "climb"]),
             ladder_down: find(&["ladder_down", "climb"]),
             ladder_stillness: find(&["ladder_stillness", "climbing", "climb"]),
@@ -381,7 +384,17 @@ impl YTreeModel {
             hold_final(name,clip) && elapsed>=f64::from(clip.length))
     }
 
+    pub(crate) fn authored_count(&self) -> usize {
+        self.named.len() - self.lookup.water.added
+    }
+
+    /// Source-only list for auditing. Keep supplemental clips out of the
+    /// denominator, and leave every pre-existing action number unchanged.
     pub fn animation_names(&self) -> Vec<&str> {
+        self.named[..self.authored_count()].iter().map(|(n, _)| n.as_str()).collect()
+    }
+
+    pub fn playable_names(&self) -> Vec<&str> {
         self.named.iter().map(|(n, _)| n.as_str()).collect()
     }
 
@@ -699,7 +712,9 @@ fn decode_ytree(slug: &str, sprite: &'static str, b: &[u8]) -> Option<YTreeModel
         .map(|yb| decode_yanim(&yb))
         .unwrap_or_else(|| (std::array::from_fn(|_| None), Vec::new()));
     let lookup = NamedLookup::from_named(&named);
-    Some(YTreeModel { sprite, scale, bones, slots, named, lookup })
+    let mut model = YTreeModel { sprite, scale, bones, slots, named, lookup };
+    model.prepare_water();
+    Some(model)
 }
 
 static YTREE_CACHE: OnceLock<Vec<Option<YTreeModel>>> = OnceLock::new();
@@ -721,21 +736,46 @@ fn lerp3(a: Vec3, b: Vec3, t: f32) -> Vec3 {
     ]
 }
 
-/// A gesture starts when it becomes visible, not at an arbitrary phase of world time.
-static PREVIEW_START: Mutex<Option<f32>> = Mutex::new(None);
+/// The animation clock and the gameplay clock are different: transitions,
+/// items and hurt use world time; a water cycle starts on pose entry.
+/// Blender supplies the same elapsed time its status bar displays.
+pub(crate) struct SampleTime {
+    pub now: f64,
+    pub water_elapsed: Option<f32>,
+}
 
-pub(crate) fn reset_preview() {
-    if let Ok(mut start) = PREVIEW_START.lock() {
-        *start = None;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Preview,
+    Water(water::Motion),
+}
+
+#[derive(Default)]
+struct PhaseClock(Option<(Phase, f64)>);
+
+impl PhaseClock {
+    fn sample(&mut self, now: f64, phase: Option<Phase>) -> f32 {
+        let Some(key) = phase else {
+            self.0 = None;
+            return now as f32;
+        };
+        if let Some((previous, start)) = self.0
+            && previous == key
+            && start <= now
+        {
+            return (now - start) as f32;
+        }
+        self.0 = Some((key, now));
+        0.
     }
 }
 
-fn preview_time(time: f32, active: bool) -> f32 {
-    let Ok(mut start) = PREVIEW_START.lock() else { return time };
-    if !active || start.is_some_and(|s| time < s) {
-        *start = None;
+static PREVIEW_START: Mutex<PhaseClock> = Mutex::new(PhaseClock(None));
+
+pub(crate) fn reset_preview() {
+    if let Ok(mut clock) = PREVIEW_START.lock() {
+        *clock = PhaseClock::default();
     }
-    if active { time - *start.get_or_insert(time) } else { time }
 }
 
 fn hold_final(name: &str, clip: &AnimSlot) -> bool {
@@ -901,30 +941,6 @@ fn apply_procedural_locomotion(bones: &[TreeBone], attrs: &mut [BoneAttr], slot:
                 BoneRole::Skirt | BoneRole::Hair => a.rot[0] += 0.20,
                 _ => {}
             },
-            SLOT_SWIM => {
-                let stroke = (t * 5.2).sin();
-                let kick = (t * 7.8).sin();
-                match b.role {
-                    BoneRole::Root => {
-                        a.rot[0] -= 1.25;
-                        a.pos[1] += (t * 2.6).sin() * 0.4;
-                    }
-                    BoneRole::Head => a.rot[0] += 0.55,
-                    BoneRole::LeftArm => {
-                        a.rot[0] += 1.65 + stroke * 0.85;
-                        a.rot[2] -= 0.45 + stroke.abs() * 0.25;
-                    }
-                    BoneRole::RightArm => {
-                        a.rot[0] += 1.65 - stroke * 0.85;
-                        a.rot[2] += 0.45 + stroke.abs() * 0.25;
-                    }
-                    BoneRole::LeftLeg => a.rot[0] += kick * 0.55,
-                    BoneRole::RightLeg => a.rot[0] -= kick * 0.55,
-                    BoneRole::LeftLowerLeg => a.rot[0] -= 0.25 + kick.max(0.0) * 0.35,
-                    BoneRole::RightLowerLeg => a.rot[0] -= 0.25 + (-kick).max(0.0) * 0.35,
-                    _ => {}
-                }
-            }
             _ => match b.role {
                 BoneRole::UpperBody => a.rot[0] += breath * 0.025,
                 BoneRole::LeftArm => a.rot[2] -= 0.06 + breath * 0.03,
@@ -1097,6 +1113,8 @@ fn apply_procedural_gesture(bones: &[TreeBone], attrs: &mut [BoneAttr], g_idx: u
 struct BlendCache {
     model_ptr: usize,
     last_time: f32,
+    water: Option<water::Motion>,
+    transition: Option<(f32, Vec<BoneAttr>)>,
     swing_start: f32,
     was_swinging: bool,
     off_swing_start: f32,
@@ -1133,13 +1151,30 @@ pub(super) struct PlayerFrame<'a> {
     pub gesture: usize,
 }
 
+impl PlayerFrame<'_> {
+    pub(crate) fn water(&self) -> Option<water::Motion> {
+        let st = self.st;
+        if self.player.death_time > 0 || self.player.hurt_time > 0
+            || st.sleeping || st.riding || st.elytra_flying || st.creative_flying {
+            None
+        } else if st.swimming {
+            Some(water::Motion::Stroke)
+        } else if st.in_water {
+            Some(water::Motion::Tread)
+        } else {
+            None
+        }
+    }
+}
+
 /// Shared layer sampler. Neither the material atlas nor YTree quads are needed here.
 fn evaluate_pose(
     model: &YTreeModel,
     frame: PlayerFrame<'_>,
     named_anim_idx: Option<usize>,
-    time_sec: f32,
+    timing: SampleTime,
 ) -> (Vec<BoneAttr>, &'static str) {
+    let time_sec = timing.now as f32;
     let PlayerFrame { player, st, items: [main_item, off_item], gesture: g_idx } = frame;
     let walk_speed = player.walk_speed.min(1.0);
     let is_moving = st.moving || walk_speed > 0.03;
@@ -1156,6 +1191,7 @@ fn evaluate_pose(
 
     // Layer 1: Primary animation state (custom `/ysm_play <name>` > `G` extra gesture > official YSM priority!)
     let active_named = named_anim_idx.and_then(|i| model.named.get(i));
+    let water = frame.water().filter(|_| active_named.is_none());
     let active_gesture = active_named.is_none()
         && g_idx > 0
         && !is_dead
@@ -1170,10 +1206,17 @@ fn evaluate_pose(
         && !st.crouching
         && !in_air
         && player.hurt_time == 0;
-    let action_time = if st.local {
-        preview_time(time_sec, active_named.is_some() || active_gesture)
+    let action_time = if let Some(elapsed) = timing.water_elapsed {
+        elapsed
+    } else if st.local {
+        let phase = if active_named.is_some() || active_gesture {
+            Some(Phase::Preview)
+        } else {
+            water.map(Phase::Water)
+        };
+        PREVIEW_START.lock().map_or(time_sec, |mut clock| clock.sample(timing.now, phase))
     } else {
-        time_sec
+        time_sec // remote players never advance the local player's clock
     };
     let state_name: &'static str;
     let suppress_head_look: bool;
@@ -1290,23 +1333,15 @@ fn evaluate_pose(
                 }
             }
         }
-    } else if st.swimming {
-        state_name = "swim";
+    } else if let Some(action) = water {
+        state_name = action.name();
         suppress_head_look = false;
         suppress_arm_overlay = false;
-        if let Some(ref clip) = model.slots[SLOT_SWIM] {
-            apply_slot(clip, time_sec, &mut attrs, false, false);
+        if let Some(clip) = named_clip(model, model.lookup.water.index(action)) {
+            apply_slot(clip, action_time, &mut attrs, false, false);
         } else {
-            apply_procedural_locomotion(&model.bones, &mut attrs, SLOT_SWIM, time_sec);
-        }
-    } else if st.in_water {
-        state_name = "swim_stand";
-        suppress_head_look = false;
-        suppress_arm_overlay = false;
-        if let Some(clip) = named_clip(model, model.lookup.swim_stand).or(model.slots[SLOT_SWIM].as_ref()) {
-            apply_slot(clip, time_sec, &mut attrs, false, false);
-        } else {
-            apply_procedural_locomotion(&model.bones, &mut attrs, SLOT_SWIM, time_sec);
+            // Unsupported (non-humanoid) skeleton: never substitute a flying pose.
+            apply_procedural_locomotion(&model.bones, &mut attrs, SLOT_IDLE, time_sec);
         }
     } else if st.climbing {
         suppress_head_look = false;
@@ -1395,7 +1430,9 @@ fn evaluate_pose(
         Procedural(u32),
     }
 
-    let main_clip = if suppress_arm_overlay {
+    // A held item follows its socket during a stroke; only active use and
+    // swings can take over that arm. Static holds often key the entire body.
+    let main_clip = if suppress_arm_overlay || (water.is_some() && st.main_use == UseKind::None) {
         None
     } else {
         let item_use = item_named(model, "use_mainhand", main_item);
@@ -1538,7 +1575,8 @@ fn evaluate_pose(
     // Layer 2.5b: Official YSM Offhand `hold_offhand:*` + `use_offhand:*`!
     let item_off_use = item_named(model, "use_offhand", off_item);
     let item_off_hold = item_named(model, "hold_offhand", off_item);
-    let off_clip: Option<(u32, Option<&AnimSlot>, bool)> = if suppress_arm_overlay {
+    let off_clip: Option<(u32, Option<&AnimSlot>, bool)> = if suppress_arm_overlay
+        || (water.is_some() && st.off_use == UseKind::None) {
         None
     } else {
         match st.off_use {
@@ -1647,7 +1685,7 @@ fn evaluate_pose(
                 Some(c) => {
                     c.model_ptr != model_ptr
                         || c.attrs.len() != attrs.len()
-                        || (time_sec - c.last_time).abs() > 0.6
+                        || time_sec < c.last_time || (time_sec - c.last_time) > 0.6
                 }
                 None => true,
             };
@@ -1655,6 +1693,8 @@ fn evaluate_pose(
                 *guard = Some(BlendCache {
                     model_ptr,
                     last_time: time_sec,
+                    water,
+                    transition: None,
                     swing_start: if st.main_swinging { time_sec } else { -10.0 },
                     was_swinging: st.main_swinging,
                     off_swing_start: if st.off_swinging { time_sec } else { -10.0 },
@@ -1677,7 +1717,24 @@ fn evaluate_pose(
                 }
                 cache.was_off_swinging = st.off_swinging;
 
-                let alpha = (dt * 14.0).clamp(0.12, 1.0);
+                // Ease across the waterline only. Continual low-pass filtering
+                // of the stroke made limbs lag the panel by a frame-rate-dependent delay.
+                if cache.water != water {
+                    cache.water = water;
+                    cache.transition = Some((time_sec, cache.attrs.clone()));
+                }
+                if cache.transition.as_ref().is_some_and(|(t, _)| time_sec - t >= 0.16) {
+                    cache.transition = None;
+                }
+                let alpha = if let Some((start, from)) = &cache.transition {
+                    cache.attrs.copy_from_slice(from);
+                    let t = ((time_sec - start) / 0.16).clamp(0., 1.);
+                    t * t * (3. - 2. * t)
+                } else if water.is_some() {
+                    1.
+                } else {
+                    (dt * 14.0).clamp(0.12, 1.0)
+                };
                 for (prev, target) in cache.attrs.iter_mut().zip(attrs.iter_mut()) {
                     let target_hidden = target.scale[0].abs() < 1e-3
                         || target.scale[1].abs() < 1e-3
@@ -1782,10 +1839,12 @@ pub fn draw_ytree_model(
         return (false, "none");
     }
 
-    let time_sec = (draw.animation_time() as f32) * 0.05;
+    let now = draw.animation_time() * 0.05;
     let tint = if player.hurt_time > 0 || player.death_time > 0 { 0xFF8888 } else { 0xFFFFFF };
     let frame = PlayerFrame { player, st, items: [main_item, off_item], gesture: g_idx };
-    let (mut attrs, state_name) = evaluate_pose(model, frame, named_anim_idx, time_sec);
+    let (mut attrs, state_name) = evaluate_pose(
+        model, frame, named_anim_idx, SampleTime { now, water_elapsed: None },
+    );
 
     // 个别角色（“娘”系）头身比偏大：单独缩 Head 骨骼及其子树，不影响身体。
     if (head_scale - 1.0).abs() > 1e-3 {
