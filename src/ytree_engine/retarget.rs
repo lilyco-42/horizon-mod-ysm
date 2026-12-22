@@ -311,9 +311,9 @@ impl Binding {
         &mut self,
         model: &YTreeModel,
         frame: PlayerFrame<'_>,
-        seconds: f32,
+        timing: super::SampleTime,
     ) -> &'static str {
-        let (attrs, state) = evaluate_pose(model, frame, None, seconds);
+        let (attrs, state) = evaluate_pose(model, frame, None, timing);
         self.scratch.attrs = attrs;
         state
     }

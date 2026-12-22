@@ -9,13 +9,35 @@ pub(super) struct Rigid {
     real: Quat,
     dual: Quat,
 }
+fn rotation(m: Mat3A) -> Option<Quat> {
+    if m.determinant() <= 0. || !(m.transpose() * m).abs_diff_eq(Mat3A::IDENTITY, 1e-5) {
+        return None;
+    }
+    Some(Quat::from_mat3a(&m).normalize())
+}
+
+/// Interpolate a rigid joint about its own rest pivot. Blending the twelve
+/// matrix coefficients shrinks arms on fast strokes and defeats dual-quaternion
+/// skinning between keyframes. Preserve real scale/shear channels as authored.
+pub(super) fn between(a: Affine3A, b: Affine3A, pivot: Vec3, t: f32) -> Affine3A {
+    if t == 0. || a == b {
+        return a;
+    }
+    if let (Some(q0), Some(q1)) = (rotation(a.matrix3), rotation(b.matrix3)) {
+        let rot = q0.slerp(q1, t);
+        let at = a.transform_point3(pivot).lerp(b.transform_point3(pivot), t);
+        Affine3A::from_rotation_translation(rot, at - rot * pivot)
+    } else {
+        Affine3A {
+            matrix3: a.matrix3 * (1. - t) + b.matrix3 * t,
+            translation: a.translation.lerp(b.translation, t),
+        }
+    }
+}
+
 impl Rigid {
     fn from_pose(pose: &Affine3A) -> Option<Self> {
-        let m = pose.matrix3;
-        if m.determinant() <= 0. || !(m.transpose() * m).abs_diff_eq(Mat3A::IDENTITY, 1e-5) {
-            return None;
-        }
-        let real = Quat::from_mat3a(&m).normalize();
+        let real = rotation(pose.matrix3)?;
         let t = pose.translation;
         let dual = Quat::from_xyzw(t.x, t.y, t.z, 0.) * real * 0.5;
         Some(Self { real, dual })
@@ -75,6 +97,22 @@ mod tests {
         assert!((p.distance(Vec3::Z) - 1.).abs() < 1e-5);
         assert!(p.z > 1.99);
     }
+    #[test]
+    fn sampling_preserves_pivot_and_authored_stretch() {
+        let pivot = Vec3::new(3., 1., 7.);
+        let a = Affine3A::IDENTITY;
+        let q = Quat::from_rotation_x(2.85);
+        let b = Affine3A::from_rotation_translation(q, pivot - q * pivot);
+        let half = between(a, b, pivot, 0.5);
+        assert!(half.transform_point3(pivot).abs_diff_eq(pivot, 1e-5));
+        assert!((half.matrix3.determinant() - 1.).abs() < 1e-5);
+        let scale = Affine3A::from_scale(Vec3::new(1., 1., 0.));
+        assert_eq!(
+            between(a, scale, pivot, 0.5).transform_vector3(Vec3::Z),
+            0.5 * Vec3::Z
+        );
+    }
+
     #[test]
     fn non_uniform_scale_stays_affine() {
         let pose = [

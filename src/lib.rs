@@ -15,6 +15,7 @@ use mod_api::{
     UseAnimation,
 };
 use std::collections::HashMap;
+use ytree_engine::water::{Motion, Posture};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
@@ -324,11 +325,8 @@ static RENDER_SCALE_PCT: AtomicU32 = AtomicU32::new(100);
 static LOCAL_RIDING: AtomicBool = AtomicBool::new(false);
 static LOCAL_IN_BOAT: AtomicBool = AtomicBool::new(false);
 static LOCAL_SLEEPING_SRV: AtomicBool = AtomicBool::new(false);
-static LOCAL_IN_WATER: AtomicBool = AtomicBool::new(false);
-static LOCAL_SWIMMING: AtomicBool = AtomicBool::new(false);
-static LOCAL_WATER_DEPTH_MM: AtomicU32 = AtomicU32::new(0);
-static LOCAL_EYE_IN_WATER: AtomicBool = AtomicBool::new(false);
-static LOCAL_EYE_HEIGHT_MM: AtomicU32 = AtomicU32::new(1620);
+static LOCAL_ENTITY_ID: AtomicU32 = AtomicU32::new(u32::MAX);
+static LOCAL_POSTURE: Mutex<Posture> = Mutex::new(Posture::DRY);
 static LOCAL_CREATIVE_FLYING: AtomicBool = AtomicBool::new(false);
 static LOCAL_CLIMBING: AtomicBool = AtomicBool::new(false);
 static LOCAL_VEL_Y_MM: AtomicI32 = AtomicI32::new(0);
@@ -400,6 +398,17 @@ fn mapping_down(host: &dyn ClientHost, name: &str) -> bool {
         .ok()
         .flatten()
         .is_some_and(|m| m.down)
+}
+
+fn movement_input(host: &dyn ClientHost) -> bool {
+    mapping_down(host, "key.forward")
+        || mapping_down(host, "key.back")
+        || mapping_down(host, "key.left")
+        || mapping_down(host, "key.right")
+        || host.is_key_down("key.keyboard.w")
+        || host.is_key_down("key.keyboard.s")
+        || host.is_key_down("key.keyboard.a")
+        || host.is_key_down("key.keyboard.d")
 }
 
 const LIVE_STATE_NAMES: [&str; 27] = [
@@ -1007,7 +1016,7 @@ impl Hooks for YsmModelsMod {
             return Flow::Cancel;
         } else if cmd == "ysm_stop" {
             blender_steve::resume(0);
-            let _ = host.chat_line(Text::literal("§b[YSM 3D]§r 已恢复自动动作状态机 (idle/walk/run/sneak/ride)"));
+            let _ = host.chat_line(Text::literal("§b[YSM 3D]§r 已恢复自动动作 (idle/walk/run/swim/swim_stand 等)"));
             return Flow::Cancel;
         } else if cmd == "ysm_anims" || cmd == "ysm_list" || cmd.starts_with("ysm_anims ") || cmd.starts_with("ysm_list ") {
             let filter = cmd
@@ -1019,7 +1028,7 @@ impl Hooks for YsmModelsMod {
             let p_idx = PERSONA_IDX.load(Ordering::Relaxed) as usize % PERSONAS.len();
             let ytrees = ytree_engine::get_ytree_models(&MODEL_SPECS);
             if let Some(Some(ytree)) = ytrees.get(p_idx % ytrees.len()) {
-                let all = ytree.animation_names();
+                let all = ytree.playable_names();
                 let matched: Vec<String> = all
                     .iter()
                     .enumerate()
@@ -1334,33 +1343,29 @@ impl Hooks for YsmModelsMod {
             }
         }
         let tick = TICK_COUNTER.fetch_add(1, Ordering::Relaxed);
-        // Sample 100% client-predicted movement/posture state (works in both singleplayer & multiplayer!)
+        // Read one coherent snapshot of the local client posture per tick.
         if let Some(player) = host.local_player() {
             let entity = player.entity();
             let living = host.living(entity);
 
-            let depth_mm = entity
-                .fluid_heights(host)
-                .and_then(|heights| {
-                    heights
-                        .into_iter()
-                        .find(|(k, _)| k.contains("water"))
-                        .map(|(_, h)| (h.max(0.0) * 1000.0) as u32)
-                })
-                .unwrap_or(0);
-            LOCAL_WATER_DEPTH_MM.store(depth_mm, Ordering::Relaxed);
-            let eye_water = entity
-                .eye_fluid(host)
-                .flatten()
-                .is_some_and(|f| f.contains("water"));
-            LOCAL_EYE_IN_WATER.store(eye_water, Ordering::Relaxed);
-
-            // Eye height (mm): standing ~1620, crouching ~1270, swimming/elytra ~400, sleeping ~200
-            let eye_h_mm = entity
-                .eye_height(host)
-                .map(|h| (h.max(0.0) * 1000.0) as u32)
-                .unwrap_or(1620);
-            LOCAL_EYE_HEIGHT_MM.store(eye_h_mm, Ordering::Relaxed);
+            LOCAL_ENTITY_ID.store(entity.id(), Ordering::Relaxed);
+            let posture = Posture::read(host, entity);
+            let water_changed = LOCAL_POSTURE.lock().is_ok_and(|mut prev| {
+                let changed = prev.motion != posture.motion;
+                *prev = posture;
+                changed
+            });
+            // A stationary preview can hold its last frame. Never let it
+            // pin the character in place when control returns to gameplay.
+            if host.playing() && (water_changed || movement_input(host)
+                || mapping_down(host, "key.jump") || mapping_down(host, "key.sneak")
+                || host.is_key_down("key.keyboard.space")
+                || host.is_key_down("key.keyboard.left.shift")
+                || host.is_key_down("key.keyboard.right.shift"))
+                && (NAMED_ANIM_IDX.load(Ordering::Relaxed) != u32::MAX || blender_steve::native_selected())
+            {
+                blender_steve::resume(0);
+            }
 
             let flying = player.abilities(host).is_some_and(|a| a.flying);
             LOCAL_CREATIVE_FLYING.store(flying, Ordering::Relaxed);
@@ -1377,9 +1382,13 @@ impl Hooks for YsmModelsMod {
             let blocking = living.and_then(|l| l.is_blocking(host)).unwrap_or(false);
             LOCAL_BLOCKING.store(blocking, Ordering::Relaxed);
         } else {
-            LOCAL_WATER_DEPTH_MM.store(0, Ordering::Relaxed);
-            LOCAL_EYE_IN_WATER.store(false, Ordering::Relaxed);
-            LOCAL_EYE_HEIGHT_MM.store(1620, Ordering::Relaxed);
+            LOCAL_ENTITY_ID.store(u32::MAX, Ordering::Relaxed);
+            if let Ok(mut pose) = LOCAL_POSTURE.lock() {
+                *pose = Posture::DRY;
+            }
+            LOCAL_RIDING.store(false, Ordering::Relaxed);
+            LOCAL_IN_BOAT.store(false, Ordering::Relaxed);
+            LOCAL_SLEEPING_SRV.store(false, Ordering::Relaxed);
             LOCAL_CREATIVE_FLYING.store(false, Ordering::Relaxed);
             LOCAL_CLIMBING.store(false, Ordering::Relaxed);
             LOCAL_VEL_Y_MM.store(0, Ordering::Relaxed);
@@ -1487,39 +1496,28 @@ impl Hooks for YsmModelsMod {
     }
 
     fn server_tick(&self, host: &mut dyn ServerHost, _: &mut ServerTickEvent) {
-        // Optional singleplayer/integrated-server boost (pure client works without this!)
-        let mut any_riding = false;
-        let mut any_boat = false;
-        let mut any_sleeping = false;
-        let mut any_in_water = false;
-        let mut any_swimming = false;
+        // Integrated-server hints must belong to this client, never to
+        // another player. Water posture is always predicted on the client.
+        let id = LOCAL_ENTITY_ID.load(Ordering::Relaxed);
+        let mut riding = false;
+        let mut boat = false;
+        let mut sleeping = false;
         for p in host.players().server_players() {
             let ent = p.entity();
-            if ent.is_passenger(host).unwrap_or(false) {
-                any_riding = true;
-                if let Some(veh) = ent.vehicle(host) {
-                    if veh.name(host).is_some_and(|n| {
-                        let l = n.to_ascii_lowercase();
-                        l.contains("boat") || l.contains("raft")
-                    }) {
-                        any_boat = true;
-                    }
-                }
+            if ent.id() != id {
+                continue;
             }
-            if ent.is_in_water(host).unwrap_or(false) {
-                any_in_water = true;
-            }
-            match ent.pose(host) {
-                Some("swimming") => any_swimming = true,
-                Some("sleeping") => any_sleeping = true,
-                _ => {}
-            }
+            riding = ent.is_passenger(host).unwrap_or(false);
+            boat = riding && ent.vehicle(host).and_then(|v| v.name(host)).is_some_and(|n| {
+                let name = n.to_ascii_lowercase();
+                name.contains("boat") || name.contains("raft")
+            });
+            sleeping = ent.pose(host) == Some("sleeping");
+            break;
         }
-        LOCAL_RIDING.store(any_riding, Ordering::Relaxed);
-        LOCAL_IN_BOAT.store(any_boat, Ordering::Relaxed);
-        LOCAL_SLEEPING_SRV.store(any_sleeping, Ordering::Relaxed);
-        LOCAL_IN_WATER.store(any_in_water, Ordering::Relaxed);
-        LOCAL_SWIMMING.store(any_swimming, Ordering::Relaxed);
+        LOCAL_RIDING.store(riding, Ordering::Relaxed);
+        LOCAL_IN_BOAT.store(boat, Ordering::Relaxed);
+        LOCAL_SLEEPING_SRV.store(sleeping, Ordering::Relaxed);
     }
 
     fn render_player_pre(
@@ -1531,7 +1529,9 @@ impl Hooks for YsmModelsMod {
             return Flow::Continue;
         }
         let p_idx = resolve_player_persona(event.who.name, event.who.local);
-        let g_idx = GESTURE_IDX.load(Ordering::Relaxed) as usize % GESTURES.len();
+        let g_idx = if event.who.local {
+            GESTURE_IDX.load(Ordering::Relaxed) as usize % GESTURES.len()
+        } else { 0 };
         let riding = event.who.local && LOCAL_RIDING.load(Ordering::Relaxed);
         let in_boat = event.who.local && LOCAL_IN_BOAT.load(Ordering::Relaxed);
         let crouching = event.who.local
@@ -1539,40 +1539,26 @@ impl Hooks for YsmModelsMod {
                 || host.is_key_down("key.keyboard.left.shift")
                 || host.is_key_down("key.keyboard.right.shift")
                 || IS_CROUCHING.load(Ordering::Relaxed));
-        let moving = event.who.local
-            && (mapping_down(host, "key.forward")
-                || mapping_down(host, "key.back")
-                || mapping_down(host, "key.left")
-                || mapping_down(host, "key.right")
-                || host.is_key_down("key.keyboard.w")
-                || host.is_key_down("key.keyboard.s")
-                || host.is_key_down("key.keyboard.a")
-                || host.is_key_down("key.keyboard.d"));
+        let moving = event.who.local && movement_input(host);
         let sprinting = event.who.local
             && (mapping_down(host, "key.sprint")
                 || host.is_key_down("key.keyboard.left.control")
                 || DOUBLE_TAP_SPRINT.load(Ordering::Relaxed));
         let jumping = event.who.local
             && (mapping_down(host, "key.jump") || host.is_key_down("key.keyboard.space"));
-        let water_depth = (LOCAL_WATER_DEPTH_MM.load(Ordering::Relaxed) as f32) * 0.001;
-        let eye_in_water = LOCAL_EYE_IN_WATER.load(Ordering::Relaxed);
-        let eye_height = (LOCAL_EYE_HEIGHT_MM.load(Ordering::Relaxed) as f32) * 0.001;
+        let posture = if event.who.local {
+            LOCAL_POSTURE.lock().map_or(Posture::DRY, |p| *p)
+        } else {
+            host.entity(event.player.id).map_or(Posture::DRY, |e| Posture::read(host, e))
+        };
+        let eye_height = posture.eye_height;
         let creative_flying = event.who.local && LOCAL_CREATIVE_FLYING.load(Ordering::Relaxed);
         let climbing = event.who.local && LOCAL_CLIMBING.load(Ordering::Relaxed) && !creative_flying && !riding;
         let climb_vy = (LOCAL_VEL_Y_MM.load(Ordering::Relaxed) as f32) * 0.001;
-        let server_in_water = LOCAL_IN_WATER.load(Ordering::Relaxed);
-        let server_swimming = LOCAL_SWIMMING.load(Ordering::Relaxed);
         let sleeping = event.who.local
             && (LOCAL_SLEEPING_SRV.load(Ordering::Relaxed) || eye_height <= 0.30);
-        let in_water = event.who.local
-            && (server_swimming
-                || eye_in_water
-                || water_depth > 0.35
-                || (server_in_water && !event.player.on_ground));
-        let swimming = event.who.local
-            && (server_swimming
-                || eye_in_water
-                || (in_water && (moving || eye_height < 0.75)));
+        let in_water = posture.motion.is_some() && !creative_flying && !sleeping && !riding;
+        let swimming = in_water && posture.motion == Some(Motion::Stroke);
         let elytra_flying = event.who.local
             && !event.player.on_ground
             && !creative_flying

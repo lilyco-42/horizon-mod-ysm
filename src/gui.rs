@@ -23,6 +23,7 @@ fn notice(message: Option<String>) {
 
 static CLOSE: AtomicBool = AtomicBool::new(false);
 static ANIM_SCROLL: AtomicUsize = AtomicUsize::new(0);
+static REVEAL_SELECTION: AtomicBool = AtomicBool::new(false);
 static PREV_CAMERA: AtomicU32 = AtomicU32::new(0); // 0=First, 1=ThirdBack, 2=ThirdFront
 
 const MARGIN: f32 = 10.0;
@@ -91,6 +92,7 @@ pub fn open_ysm_gui(host: &mut dyn ClientHost) -> bool {
         host.set_camera_type(CameraType::ThirdPersonFront);
         notice(None);
         ANIM_SCROLL.store(0, Ordering::Relaxed);
+        REVEAL_SELECTION.store(true, Ordering::Relaxed);
         true
     } else {
         false
@@ -138,10 +140,9 @@ pub fn render_ysm_gui(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'
     let p_idx = PERSONA_IDX.load(Ordering::Relaxed) as usize % PERSONAS.len();
     let named_raw = NAMED_ANIM_IDX.load(Ordering::Relaxed);
     let ytrees = ytree_engine::get_ytree_models(&MODEL_SPECS);
-    let anims: Vec<&str> = ytrees
-        .get(p_idx % ytrees.len())
-        .and_then(|m| m.as_ref())
-        .map(|m| m.animation_names())
+    let source = ytrees.get(p_idx % ytrees.len()).and_then(|m| m.as_ref());
+    let anims: Vec<&str> = source
+        .map(|m| m.playable_names())
         .unwrap_or_default();
 
     // === LEFT PANEL: 3D Model Selector ===
@@ -253,7 +254,15 @@ pub fn render_ysm_gui(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'
 
     let max_vis = visible_rows(sh);
     let max_scroll = anims.len().saturating_sub(max_vis);
-    let scroll = ANIM_SCROLL.load(Ordering::Relaxed).min(max_scroll);
+    // Wait for the real screen height before revealing a command selection.
+    // Leave the first page intact if the active row is already visible.
+    let scroll = if REVEAL_SELECTION.swap(false, Ordering::Relaxed)
+        && (named_raw as usize) < anims.len()
+    {
+        (named_raw as usize + 1).saturating_sub(max_vis)
+    } else {
+        ANIM_SCROLL.load(Ordering::Relaxed).min(max_scroll)
+    };
     ANIM_SCROLL.store(scroll, Ordering::Relaxed);
 
     let list_y = ry + 34.0 + row_h + 4.0;
@@ -279,7 +288,11 @@ pub fn render_ysm_gui(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'
         if active {
             draw.fill([rect[0], rect[1], 3.0, rect[3]], 0xFFE8_79F9);
         }
-        let label = format!("{}. {}", idx + 1, name);
+        let label = if source.is_some_and(|m| m.is_water_fallback(idx)) {
+            format!("{}. {} · {}", idx + 1, name, tr("builtin", "内置"))
+        } else {
+            format!("{}. {}", idx + 1, name)
+        };
         let color = if active { 0xFFFF_F59D } else { 0xFFE2_E8F0 };
         let text = fit(draw, &label, right_w - 22.);
         draw.text(
@@ -339,14 +352,14 @@ pub fn key_pressed(key: &str, repeat: bool, height: f32) -> bool {
             ANIM_SCROLL.store(0, Ordering::Relaxed);
             return true;
         }
-        "key.keyboard.up" | "key.keyboard.down" | "key.keyboard.enter" => {}
+        "key.keyboard.up" | "key.keyboard.down" | "key.keyboard.enter" | "key.keyboard.end" => {}
         _ => return false,
     }
     let p = PERSONA_IDX.load(Ordering::Relaxed) as usize % PERSONAS.len();
     let Some(Some(src)) = ytree_engine::get_ytree_models(&MODEL_SPECS).get(p) else {
         return false;
     };
-    let total = src.animation_names().len();
+    let total = src.playable_names().len();
     if total == 0 {
         return false;
     }
@@ -354,6 +367,7 @@ pub fn key_pressed(key: &str, repeat: bool, height: f32) -> bool {
     let from = ANIM_SCROLL.load(Ordering::Relaxed);
     let rows = visible_rows(height);
     let next = match key {
+        "key.keyboard.end" => total - 1,
         _ if id >= total => from.min(total - 1),
         "key.keyboard.up" => id.saturating_sub(1),
         "key.keyboard.down" => (id + 1).min(total - 1),
@@ -411,10 +425,9 @@ pub fn handle_mouse_click(
 
     let p_idx = PERSONA_IDX.load(Ordering::Relaxed) as usize % PERSONAS.len();
     let ytrees = ytree_engine::get_ytree_models(&MODEL_SPECS);
-    let anims: Vec<&str> = ytrees
-        .get(p_idx % ytrees.len())
-        .and_then(|m| m.as_ref())
-        .map(|m| m.animation_names())
+    let source = ytrees.get(p_idx % ytrees.len()).and_then(|m| m.as_ref());
+    let anims: Vec<&str> = source
+        .map(|m| m.playable_names())
         .unwrap_or_default();
 
     let max_vis = visible_rows(sh);
@@ -454,7 +467,7 @@ pub fn handle_mouse_scroll(
     let total = ytrees
         .get(p_idx % ytrees.len())
         .and_then(|m| m.as_ref())
-        .map(|m| m.animation_names().len())
+        .map(|m| m.playable_names().len())
         .unwrap_or(0);
     let max_vis = visible_rows(sh);
     let max_scroll = total.saturating_sub(max_vis);

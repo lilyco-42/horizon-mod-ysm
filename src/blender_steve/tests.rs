@@ -359,3 +359,169 @@ fn a_native_override_is_cleared_by_the_same_stop_used_for_the_panel() {
     assert_eq!(NAMED_ANIM_IDX.load(Relaxed), u32::MAX);
     command("off").unwrap();
 }
+
+#[test]
+#[ignore = "requires the local YAN2 pairs and the 31-joint Blender avatar"]
+fn water_poses_on_local_rigs() {
+    let models = ytree_engine::get_ytree_models(&MODEL_SPECS);
+    let mut a = demo_asset();
+    let targets = &a.asset.joints;
+    let joint = |name: &str| targets.iter().position(|j| j.name == name).unwrap();
+    let mut report = String::from(
+        "model\taction\tframes\tbound\tactive\tmin_hand_motion\tmin_kick\tmin_forward\tmin_vertical\n",
+    );
+    for ((slug, _), src) in MODEL_SPECS.iter().zip(models) {
+        let src = src.as_ref().unwrap();
+        let mut b = Binding::new(src, targets);
+        for key in ["swim", "swim_stand"] {
+            let (i, found) = src
+                .find_animation(key)
+                .unwrap_or_else(|| panic!("{slug} lacks {key}"));
+            assert_eq!(key, found);
+            let (length, frames) = src.clip_info(i);
+            let cov = b.clips[i];
+            assert!(cov.bound >= 6 && length > 0. && frames > 2);
+            let mut reference = None;
+            let mut min_forward = f32::MAX;
+            let mut min_vertical = f32::MAX;
+            let mut travel = [0f32; 4];
+            for k in 0..frames {
+                b.reference_sample(src, i, k as f32 * length / (frames - 1) as f32);
+                assert!(b.solve(src, targets, &mut a.skin.pose));
+                if src.is_water_fallback(i) {
+                    // Check the authored motion *before* the optional ground
+                    // correction. It must not hide a clipped hand or hair tip.
+                    a.skin.deform(&a.asset, 1.);
+                    assert!(
+                        a.skin.points.iter().all(|v| v[1] >= -1e-4),
+                        "{slug}/{key} frame {k} dips below the floor"
+                    );
+                }
+                let at = |n: &str| {
+                    let j = joint(n);
+                    a.skin.pose[j].transform_point3(targets[j].pivot.into()) * a.asset.mesh.scale
+                };
+                let spine = at("Head") - at("Waist");
+                min_forward = min_forward.min(-spine.y);
+                min_vertical = min_vertical.min(spine.z);
+                let sample = ["LeftHand", "RightHand", "LeftFoot", "RightFoot"].map(at);
+                let first = reference.get_or_insert(sample);
+                for n in 0..4 {
+                    travel[n] = travel[n].max(sample[n].distance(first[n]));
+                }
+            }
+            let hand = travel[0].min(travel[1]);
+            let foot = travel[2].min(travel[3]);
+            report.push_str(&format!("{slug}\t{key}\t{frames}\t{}\t{}\t{hand:.4}\t{foot:.4}\t{min_forward:.4}\t{min_vertical:.4}\n",cov.bound,cov.active));
+            assert!(
+                hand > 0.025 && foot > 0.02,
+                "no bilateral stroke {slug}/{key}: {travel:?}"
+            );
+            if key == "swim" {
+                assert!(min_forward > 0.32, "not swimming {slug}: {min_forward}");
+            } else {
+                assert!(min_vertical > 0.38, "not treading {slug}: {min_vertical}");
+            }
+        }
+    }
+    let dir = std::path::PathBuf::from(std::env::var("AVATAR_QA").unwrap());
+    std::fs::write(dir.join("water.tsv"), report).unwrap();
+}
+
+#[test]
+fn native_turns_keep_the_joint_radius_between_frames() {
+    let mut data = fixture();
+    data["clips"]["walk"]["frames"][1][0] =
+        serde_json::json!([0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0]);
+    let mut a = Avatar::parse(data.to_string().as_bytes()).unwrap();
+    let st = PlayerAnimState {
+        moving: true,
+        ..Default::default()
+    };
+    a.sample(live(&st), 42., 1.);
+    a.sample(live(&st), 42.5, 1.);
+    let right = a.skin.pose[0].transform_vector3(Vec3::X);
+    assert!(
+        right.abs_diff_eq((Vec3::X + Vec3::Y).normalize(), 1e-5),
+        "{right}"
+    );
+    a.sample(live(&st), 43.5, 1.);
+    assert!(
+        a.skin.pose[0]
+            .transform_vector3(Vec3::X)
+            .abs_diff_eq(right, 1e-5)
+    );
+}
+
+#[test]
+#[ignore = "requires local 31-joint avatar and water source fixtures"]
+fn water_auto_syncs_to_entry_and_passive_items_follow_the_hands() {
+    let models = ytree_engine::get_ytree_models(&MODEL_SPECS);
+    let mut a = demo_asset();
+    let src = models[9].as_ref().unwrap();
+    let mut reference = Binding::new(src, &a.asset.joints);
+    let mut direct = vec![Affine3A::IDENTITY; a.asset.joints.len()];
+    for (start, motion) in [
+        (250., "swim_stand"),
+        (250.5, "swim"),
+        (251., "swim_stand"),
+        (251.5, "swim"),
+    ] {
+        let st = PlayerAnimState {
+            local: true,
+            in_water: true,
+            swimming: motion == "swim",
+            main_cat: ytree_engine::HeldCat::Sword,
+            off_cat: ytree_engine::HeldCat::Shield,
+            ..Default::default()
+        };
+        let (index, _) = src.find_animation(motion).unwrap();
+        assert!(src.is_water_fallback(index));
+        for elapsed in [0., 0.05, 0.1, 0.16, 0.25, 0.4] {
+            let mut v = live(&st);
+            v.source = Some(src);
+            v.frame.items = [Some("minecraft:diamond_sword"), Some("minecraft:shield")];
+            v.frame.gesture = 2;
+            assert_eq!(a.sample(v, start + elapsed, 1.), (motion, true));
+            assert!((a.play.clock.elapsed - elapsed).abs() < 1e-5);
+            if elapsed < 0.2 {
+                continue;
+            }
+            reference.named(src, index, elapsed as f32).unwrap();
+            assert!(reference.solve(src, &a.asset.joints, &mut direct));
+            for (i, j) in a.asset.joints.iter().enumerate() {
+                if matches!(
+                    j.name.as_str(),
+                    "Waist"
+                        | "LeftArm"
+                        | "RightArm"
+                        | "LeftHand"
+                        | "RightHand"
+                        | "LeftFoot"
+                        | "RightFoot"
+                        | "LeftHandLocator"
+                        | "RightHandLocator"
+                ) {
+                    assert!(
+                        a.skin.pose[i].abs_diff_eq(direct[i], 2e-4),
+                        "{motion} at {elapsed}: {}",
+                        j.name
+                    );
+                }
+            }
+            assert!(
+                a.skin
+                    .grips(&a.asset, Some(&reference), 1.)
+                    .iter()
+                    .all(Option::is_some)
+            );
+        }
+    }
+    let dry = PlayerAnimState {
+        local: true,
+        ..Default::default()
+    };
+    let mut land = live(&dry);
+    land.source = Some(src);
+    assert_eq!(a.sample(land, 252., 1.), ("idle", true));
+}

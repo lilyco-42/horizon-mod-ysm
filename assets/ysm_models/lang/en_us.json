@@ -12,6 +12,7 @@
   "ysm_models.panel.preview": "YSM 3D preview",
   "ysm_models.panel.switch": "Select model",
   "ysm_models.panel.library": "Motions",
+  "ysm_models.panel.builtin": "Built-in",
   "ysm_models.panel.play": "Scroll · Click to play",
   "ysm_models.panel.active": "Auto active",
   "ysm_models.panel.auto": "Resume auto",

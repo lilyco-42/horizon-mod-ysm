@@ -23,7 +23,7 @@ def rgb(color):
 def base_color(material):
     if not material:
         return 0xffffff
-    if material.use_nodes:
+    if material.node_tree and (bpy.app.version >= (5, 0, 0) or material.use_nodes):
         for node in material.node_tree.nodes:
             if node.type == 'BSDF_PRINCIPLED':
                 return rgb(node.inputs['Base Color'].default_value)

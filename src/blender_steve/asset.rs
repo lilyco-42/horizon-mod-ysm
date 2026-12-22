@@ -164,18 +164,17 @@ impl Asset {
 }
 
 impl Clip {
-    pub fn sample(&self, elapsed: f64, pose: &mut [Affine3A]) {
+    pub fn sample(&self, elapsed: f64, joints: &[Joint], pose: &mut [Affine3A]) {
         let t = (elapsed * f64::from(self.fps)).rem_euclid(self.frames.len() as f64);
         let i = t as usize;
         let a = &self.frames[i];
         let b = &self.frames[(i + 1) % self.frames.len()];
-        for ((dst, p), q) in pose.iter_mut().zip(a).zip(b) {
-            // Blender exports three rows, glam takes columns including translation.
-            let data = std::array::from_fn(|k| {
-                let j = k % 3 * 4 + k / 3;
-                p[j] + (q[j] - p[j]) * t.fract() as f32
-            });
-            *dst = Affine3A::from_cols_array(&data);
+        // Blender stores three rows; glam takes columns including translation.
+        let affine =
+            |p: &Matrix| Affine3A::from_cols_array(&std::array::from_fn(|k| p[k % 3 * 4 + k / 3]));
+        for ((dst, joint), (p, q)) in pose.iter_mut().zip(joints).zip(a.iter().zip(b)) {
+            *dst =
+                super::deform::between(affine(p), affine(q), joint.pivot.into(), t.fract() as f32);
         }
     }
 }

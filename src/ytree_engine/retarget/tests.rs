@@ -273,3 +273,92 @@ fn global_space_matches_independent_source_fk_on_equal_rigs() {
         posed.transform_point3(wrist),
     );
 }
+
+fn two_frames(angle: f32) -> AnimSlot {
+    AnimSlot {
+        loop_mode: LOOP_REPEAT,
+        length: 1.,
+        frame_count: 2,
+        has_rot_motion: true,
+        tracks: vec![AnimTrack {
+            bone_index: 0,
+            flags: FLAG_ROT,
+            rot: vec![[0.; 3], [angle, 0., 0.]],
+            pos: vec![],
+            scale: vec![],
+        }],
+    }
+}
+
+#[test]
+fn fly_alias_never_becomes_swim_and_both_loops_bind() {
+    let mut src = model(vec![
+        bone("root", None, V::ZERO),
+        bone("allbody", Some(0), V::Y),
+        bone("head", Some(1), 2. * V::Y),
+        bone("leftarm", Some(1), V::new(0.3, 1.8, 0.)),
+        bone("rightarm", Some(1), V::new(-0.3, 1.8, 0.)),
+        bone("leftleg", Some(1), V::new(0.2, 1., 0.)),
+        bone("rightleg", Some(1), V::new(-0.2, 1., 0.)),
+    ]);
+    let joints: Vec<_> = src
+        .bones
+        .iter()
+        .map(|b| joint(&b.name, b.parent, axes(b.pivot)))
+        .collect();
+    src.named.push(("fly".into(), two_frames(0.22)));
+    src.slots[crate::ytree_engine::SLOT_SWIM] = Some(two_frames(0.22));
+    src.prepare_water();
+    assert_eq!(src.animation_names(), ["fly"]);
+    assert_eq!(src.playable_names(), ["fly", "swim", "swim_stand"]);
+    assert_eq!(src.find_animation("1"), Some((0, "fly")));
+    let mut b = Binding::new(&src, &joints);
+    for (name, duration) in [("swim", 1.2), ("swim_stand", 1.6)] {
+        let (i, found) = src.find_animation(name).unwrap();
+        assert_eq!(found, name);
+        assert!(src.is_water_fallback(i));
+        assert_eq!(b.clips[i].bound, 6);
+        let mut pose = vec![Transform::IDENTITY; joints.len()];
+        let mut sample = |t: f32| {
+            b.named(&src, i, t).unwrap();
+            assert!(b.solve(&src, &joints, &mut pose));
+            pose.clone()
+        };
+        let first = sample(0.);
+        let middle = sample(duration * 0.25);
+        let end = sample(duration);
+        assert_eq!(first, end);
+        let torso = first[0].transform_vector3(V::Z);
+        if name == "swim" {
+            assert!(torso.y < -0.9)
+        } else {
+            assert!(torso.z > 0.9)
+        }
+        for j in 3..7 {
+            assert!(!first[j].matrix3.abs_diff_eq(middle[j].matrix3, 0.01));
+        }
+    }
+}
+
+#[test]
+fn authored_water_takes_precedence_and_missing_limbs_are_not_fabricated() {
+    use crate::ytree_engine::SLOT_SWIM;
+    let mut src = model(vec![bone("root", None, V::ZERO)]);
+    src.named.push(("Swim".into(), two_frames(0.35)));
+    src.named.push(("swim_stand".into(), two_frames(0.05)));
+    src.slots[SLOT_SWIM] = Some(two_frames(1.));
+    src.prepare_water();
+    assert_eq!(src.playable_names(), src.animation_names());
+    assert_eq!(src.find_animation("swim"), Some((0, "Swim")));
+    assert!(!src.is_water_fallback(0));
+    assert_eq!(src.named[0].1.tracks[0].rot[1][0], 0.35);
+    let mut legacy = model(vec![bone("root", None, V::ZERO)]);
+    legacy.slots[SLOT_SWIM] = Some(two_frames(0.9));
+    legacy.prepare_water();
+    assert_eq!(legacy.playable_names(), ["swim"]);
+    assert!(!legacy.is_water_fallback(0));
+    assert_eq!(legacy.named[0].1.tracks[0].rot[1][0], 0.9);
+    let mut missing = model(vec![bone("root", None, V::ZERO)]);
+    missing.prepare_water();
+    assert!(missing.playable_names().is_empty());
+}

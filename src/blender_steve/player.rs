@@ -1,6 +1,6 @@
 use super::deform;
 use super::{Asset, Avatar, Bridge, Live, Skin, player_state};
-use crate::ytree_engine::{Grip, YTreeModel, retarget::Binding};
+use crate::ytree_engine::{Grip, SampleTime, YTreeModel, retarget::Binding};
 use glam::{Affine3A, Mat4, Vec3};
 
 #[derive(Default)]
@@ -53,7 +53,7 @@ impl Skin {
         let walking = matches!(name, "walk" | "sneak" | "sneaking");
         let resting = matches!(name, "sleep" | "sit");
         let standing = name == "idle" || name.starts_with("extra");
-        if !(walking || standing || resting || name == "run") {
+        if !(walking || standing || resting || matches!(name, "run" | "swim" | "swim_stand")) {
             return 0.;
         }
         let floor = self
@@ -130,7 +130,7 @@ impl Avatar {
             .or_else(|| self.asset.clips.get_key_value("idle"))
         {
             let elapsed = self.play.tick(name, time);
-            clip.sample(elapsed, &mut self.skin.pose);
+            clip.sample(elapsed, &self.asset.joints, &mut self.skin.pose);
         } else {
             self.play.tick("rest", time);
             self.skin.pose.fill(Affine3A::IDENTITY);
@@ -151,7 +151,8 @@ impl Avatar {
             let basic = player_state(frame.st);
             // A missing base clip must not suppress a native clip on legacy rigs.
             // Keep the shared YSM sampler for item use, gaze and layered actions.
-            if frame.gesture == 0
+            if frame.water().is_none()
+                && frame.gesture == 0
                 && frame.items == [None, None]
                 && !frame.st.main_swinging
                 && !frame.st.off_swinging
@@ -162,7 +163,17 @@ impl Avatar {
             {
                 return None;
             }
-            let state = b.automatic(source, frame, time as f32);
+            let water_elapsed = frame
+                .water()
+                .map(|action| self.play.tick(action.name(), time) as f32);
+            let state = b.automatic(
+                source,
+                frame,
+                SampleTime {
+                    now: time,
+                    water_elapsed,
+                },
+            );
             self.play.tick(state, time);
             state
         };
